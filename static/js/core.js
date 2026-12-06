@@ -51,6 +51,12 @@ function updateNavigationUI(sectionId) {
  * @returns {boolean} True if navigation succeeded, false if invalid/rejected
  */
 function navigateToSection(sectionId) {
+    if (typeof resetViewportScroll === "function") {
+        resetViewportScroll();
+    } else if (typeof window !== "undefined" && typeof window.resetViewportScroll === "function") {
+        window.resetViewportScroll();
+    }
+
     if (!sectionId || typeof sectionId !== 'string') {
         console.warn('[Navigation] Invalid section identifier provided:', sectionId);
         return false;

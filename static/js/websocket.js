@@ -15,6 +15,16 @@ function connectWebSocket() {
 
     ws.onopen = () => {
         if (currentFriend) {
+            if (typeof beginMessageHistoryHydration === "function") {
+                const msgBox = typeof document !== "undefined" ? document.getElementById("messages") : null;
+                const hasExistingMessages = Boolean(
+                    msgBox &&
+                    typeof messageScrollState !== "undefined" &&
+                    messageScrollState.friendUsername === currentFriend &&
+                    (typeof msgBox.querySelector === "function" ? msgBox.querySelector(".msg") : (msgBox.children && msgBox.children.length > 0))
+                );
+                beginMessageHistoryHydration(currentFriend, hasExistingMessages ? "reconnect" : "initial");
+            }
             sendSocketPayload({ type: "join", room: currentFriend });
         }
     };

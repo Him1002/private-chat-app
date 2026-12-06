@@ -3,13 +3,19 @@
     box-sizing: border-box;
 }
 
+html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+}
+
 body {
     font-family: var(--font-family-base, 'Segoe UI', system-ui, sans-serif);
     background-color: var(--color-bg, #121212);
     color: var(--color-text, #e0e0e0);
-    margin: 0;
-    overflow: hidden;
-    height: 100vh;
     display: flex;
     flex-direction: column;
 }

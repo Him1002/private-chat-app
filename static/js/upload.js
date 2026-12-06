@@ -313,6 +313,8 @@ function startUpload() {
                     const sent = sendSocketPayload(payload);
                     if (!sent) {
                         showToast("Reconnecting chat...", "normal");
+                    } else if (typeof onExplicitMessageSendAccepted === "function") {
+                        onExplicitMessageSendAccepted();
                     }
                     if (typeof cancelReplyMode === "function") {
                         cancelReplyMode(true);
@@ -810,6 +812,8 @@ function startVoiceUpload() {
                     const sent = sendSocketPayload(payload);
                     if (!sent) {
                         showToast("Reconnecting chat...", "normal");
+                    } else if (typeof onExplicitMessageSendAccepted === "function") {
+                        onExplicitMessageSendAccepted();
                     }
                     if (typeof cancelReplyMode === "function") {
                         cancelReplyMode(true);

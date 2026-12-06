@@ -1,3 +1,77 @@
+let isInitialSidebarLoad = true;
+
+function resetSidebarInitialLoadState() {
+    isInitialSidebarLoad = true;
+}
+
+function renderConversationSkeletons(container) {
+    if (!container) return;
+    container.innerHTML = "";
+    for (let i = 0; i < 5; i++) {
+        const skel = document.createElement("div");
+        skel.className = "conversation-skeleton-item";
+        skel.setAttribute("aria-hidden", "true");
+
+        const avatarWrap = document.createElement("div");
+        avatarWrap.className = "skeleton-avatar";
+
+        const info = document.createElement("div");
+        info.className = "skeleton-info";
+
+        const topRow = document.createElement("div");
+        topRow.className = "skeleton-row-top";
+        const nameLine = document.createElement("div");
+        nameLine.className = "skeleton-line skeleton-name";
+        const timeLine = document.createElement("div");
+        timeLine.className = "skeleton-line skeleton-time";
+        topRow.appendChild(nameLine);
+        topRow.appendChild(timeLine);
+
+        const bottomRow = document.createElement("div");
+        bottomRow.className = "skeleton-row-bottom";
+        const prevLine = document.createElement("div");
+        prevLine.className = "skeleton-line skeleton-preview";
+        bottomRow.appendChild(prevLine);
+
+        info.appendChild(topRow);
+        info.appendChild(bottomRow);
+
+        skel.appendChild(avatarWrap);
+        skel.appendChild(info);
+        container.appendChild(skel);
+    }
+}
+
+function renderConversationEmptyState(container) {
+    if (!container) return;
+    container.innerHTML = "";
+
+    const wrap = document.createElement("div");
+    wrap.className = "conversation-empty-state";
+
+    const iconDiv = document.createElement("div");
+    iconDiv.className = "conversation-empty-icon";
+    iconDiv.setAttribute("aria-hidden", "true");
+    iconDiv.innerHTML = `
+        <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+        </svg>
+    `;
+
+    const titleDiv = document.createElement("div");
+    titleDiv.className = "conversation-empty-title";
+    titleDiv.textContent = "Your conversations will appear here";
+
+    const descDiv = document.createElement("div");
+    descDiv.className = "conversation-empty-desc";
+    descDiv.textContent = "Start messaging by finding friends in the People section.";
+
+    wrap.appendChild(iconDiv);
+    wrap.appendChild(titleDiv);
+    wrap.appendChild(descDiv);
+    container.appendChild(wrap);
+}
+
 function switchTab(tabName) {
     currentTab = tabName;
     if (typeof AppState !== 'undefined') {
@@ -39,6 +113,12 @@ function switchTab(tabName) {
 async function loadSidebar() {
     if (!token) return;
 
+    // Show skeletons on initial list load only, and only if container is currently empty
+    const list = document.getElementById("list-area");
+    if (isInitialSidebarLoad && currentTab === 'chats' && list && (!list.children || list.children.length === 0)) {
+        renderConversationSkeletons(list);
+    }
+
     // Capture active session generation and username before dispatching async network requests
     const capturedGeneration = typeof getSessionGeneration === 'function'
         ? getSessionGeneration()
@@ -67,9 +147,6 @@ async function loadSidebar() {
     }
 
     if (!reqRes.ok || !friendRes.ok) return;
-
-    const list = document.getElementById("list-area");
-    if (list) list.innerHTML = "";
 
     const requests = await reqRes.json();
     const friends = await friendRes.json();
@@ -104,22 +181,37 @@ async function loadSidebar() {
     const selectedFriend = friends.find(f => f.username === currentFriend);
     if (selectedFriend) updateChatStatus(selectedFriend);
 
+    if (!list) return;
+
     // === RENDER LOGIC BASED ON TAB ===
     
     if (currentTab === 'chats') {
-        // -- CHATS TAB: Only show Friends (Active Chats) --
-        // (Ideally, backend should sort by 'last_message_time', for now we show all friends)
-        
         if (friends.length === 0) {
-            list.innerHTML = "<div style='padding:20px; text-align:center; color:#555;'>No chats yet.<br>Go to 'People' to add friends!</div>";
+            renderConversationEmptyState(list);
+            isInitialSidebarLoad = false;
             return;
         }
 
-        friends.forEach(f => renderFriendItem(list, f));
+        // Check if existing items in #list-area can be updated in-place
+        const existingItems = list.querySelectorAll(".item.conversation-item");
+        const canUpdateInPlace = !isInitialSidebarLoad &&
+            existingItems.length === friends.length &&
+            Array.from(existingItems).every((item, idx) => item.dataset.username === friends[idx].username);
+
+        if (canUpdateInPlace) {
+            friends.forEach(f => updateConversationRowInPlace(list, f));
+        } else {
+            const prevScrollTop = list.scrollTop;
+            list.innerHTML = "";
+            friends.forEach(f => renderConversationItem(list, f));
+            list.scrollTop = prevScrollTop;
+        }
+        isInitialSidebarLoad = false;
 
     } else if (currentTab === 'people') {
-        // -- PEOPLE TAB: Requests + Search Results + All Friends --
-        
+        const prevScrollTop = list.scrollTop;
+        list.innerHTML = "";
+
         // 1. Friend Requests
         if (requests.length > 0) {
             const reqTitle = document.createElement("div");
@@ -135,6 +227,7 @@ async function loadSidebar() {
         contactsTitle.textContent = "Your Contacts";
         list.appendChild(contactsTitle);
         friends.forEach(f => renderFriendItem(list, f));
+        list.scrollTop = prevScrollTop;
     }
 }
 
@@ -293,7 +386,168 @@ function updateSidebarUnread(username, count) {
     });
 }
 
+function renderConversationItem(container, f) {
+    const div = document.createElement("div");
+    div.className = "item conversation-item";
+    div.dataset.username = f.username || "";
+    if (currentFriend === f.username) div.classList.add("active");
+
+    const fallbackAvatar = `https://api.dicebear.com/7.x/notionists/svg?seed=${encodeURIComponent(f.username || "")}&backgroundColor=b6e3f4,c0aede,d1d4f9`;
+    const rawPic = sanitizeMediaUrl(f.profile_picture);
+    const displayName = f.display_name || f.username || "";
+    const isOnline = Boolean(f.is_online);
+    const unreadCount = (currentFriend === f.username) ? 0 : (f.unread_count || 0);
+    if (unreadCount > 0) {
+        div.classList.add("has-unread");
+    }
+
+    // 1. Avatar Container with Online Indicator Dot
+    const avatarWrap = document.createElement("div");
+    avatarWrap.className = "conversation-avatar-wrap";
+
+    const avatarDiv = document.createElement("div");
+    avatarDiv.className = "avatar";
+    const img = document.createElement("img");
+    img.alt = "";
+    img.style.width = "100%";
+    img.style.height = "100%";
+    img.style.objectFit = "cover";
+    img.style.borderRadius = "50%";
+    avatarDiv.appendChild(img);
+
+    if (!rawPic) {
+        img.src = fallbackAvatar;
+    } else if (rawPic.startsWith("http://") || rawPic.startsWith("https://") || rawPic.startsWith("blob:") || rawPic.startsWith("data:")) {
+        img.src = rawPic;
+    } else if (typeof fetchSecureMediaBlobUrl === "function") {
+        img.src = fallbackAvatar;
+        fetchSecureMediaBlobUrl(rawPic).then(blobUrl => {
+            if (blobUrl) img.src = blobUrl;
+        });
+    } else {
+        img.src = rawPic;
+    }
+
+    const onlineDot = document.createElement("span");
+    onlineDot.className = "online-indicator";
+    onlineDot.setAttribute("aria-label", "Online");
+    if (!isOnline) {
+        onlineDot.style.display = "none";
+    }
+
+    avatarWrap.appendChild(avatarDiv);
+    avatarWrap.appendChild(onlineDot);
+
+    // 2. Info Container with Two-Line Layout
+    const infoDiv = document.createElement("div");
+    infoDiv.className = "info conversation-info";
+
+    // Top line: Name + Timestamp
+    const topRow = document.createElement("div");
+    topRow.className = "conversation-row-top";
+
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "name conversation-name";
+    nameSpan.textContent = displayName;
+
+    const timeSpan = document.createElement("span");
+    timeSpan.className = "conversation-time";
+    const formattedTime = typeof formatConversationTimestamp === "function"
+        ? formatConversationTimestamp(f.last_message_time)
+        : (window.formatConversationTimestamp ? window.formatConversationTimestamp(f.last_message_time) : "");
+    timeSpan.textContent = formattedTime;
+
+    topRow.appendChild(nameSpan);
+    topRow.appendChild(timeSpan);
+
+    // Bottom line: Preview + Unread Badge
+    const bottomRow = document.createElement("div");
+    bottomRow.className = "conversation-row-bottom";
+
+    const previewSpan = document.createElement("span");
+    previewSpan.className = "conversation-preview";
+    if (f.last_message) {
+        previewSpan.textContent = f.last_message;
+    } else {
+        previewSpan.textContent = "Start a conversation";
+        previewSpan.classList.add("empty");
+    }
+
+    const badgeSpan = document.createElement("span");
+    badgeSpan.className = "unread-badge";
+    if (unreadCount <= 0) {
+        badgeSpan.style.display = "none";
+    }
+    badgeSpan.textContent = String(unreadCount);
+
+    bottomRow.appendChild(previewSpan);
+    bottomRow.appendChild(badgeSpan);
+
+    infoDiv.appendChild(topRow);
+    infoDiv.appendChild(bottomRow);
+
+    div.appendChild(avatarWrap);
+    div.appendChild(infoDiv);
+
+    div.onclick = () => startChat(f, div);
+    container.appendChild(div);
+    return div;
+}
+
+function updateConversationRowInPlace(container, f) {
+    const div = container.querySelector(`.item.conversation-item[data-username="${f.username}"]`);
+    if (!div) return;
+
+    div.classList.toggle("active", currentFriend === f.username);
+
+    const isOnline = Boolean(f.is_online);
+    const onlineDot = div.querySelector(".online-indicator");
+    if (onlineDot) {
+        onlineDot.style.display = isOnline ? "" : "none";
+    }
+
+    const displayName = f.display_name || f.username || "";
+    const nameSpan = div.querySelector(".conversation-name");
+    if (nameSpan && nameSpan.textContent !== displayName) {
+        nameSpan.textContent = displayName;
+    }
+
+    const timeSpan = div.querySelector(".conversation-time");
+    const formattedTime = typeof formatConversationTimestamp === "function"
+        ? formatConversationTimestamp(f.last_message_time)
+        : (window.formatConversationTimestamp ? window.formatConversationTimestamp(f.last_message_time) : "");
+    if (timeSpan && timeSpan.textContent !== formattedTime) {
+        timeSpan.textContent = formattedTime;
+    }
+
+    const previewSpan = div.querySelector(".conversation-preview");
+    const hasNoMessage = !f.last_message;
+    const previewText = f.last_message ? f.last_message : "Start a conversation";
+    if (previewSpan) {
+        if (previewSpan.textContent !== previewText) {
+            previewSpan.textContent = previewText;
+        }
+        previewSpan.classList.toggle("empty", hasNoMessage);
+    }
+
+    const unreadCount = (currentFriend === f.username) ? 0 : (f.unread_count || 0);
+    const badgeSpan = div.querySelector(".unread-badge");
+    if (badgeSpan) {
+        badgeSpan.textContent = String(unreadCount);
+        badgeSpan.style.display = unreadCount > 0 ? "" : "none";
+    }
+    div.classList.toggle("has-unread", unreadCount > 0);
+
+    div.onclick = () => startChat(f, div);
+}
+
 function renderFriendItem(container, f) {
+    // Context-aware dispatch: If rendering into #list-area during 'chats' tab, use conversation row
+    if (container && container.id === "list-area" && currentTab === "chats") {
+        return renderConversationItem(container, f);
+    }
+
+    // Otherwise render standard People directory contact row (preserving people.js and people tab)
     const div = document.createElement("div");
     div.className = "item";
     div.dataset.username = f.username || "";
@@ -357,6 +611,7 @@ function renderFriendItem(container, f) {
 
     div.onclick = () => startChat(f, div);
     container.appendChild(div);
+    return div;
 }
 
 async function addFriend(username) {
@@ -382,8 +637,10 @@ async function acceptRequest(id) {
 }
 
 // Global exposure
+window.renderConversationItem = renderConversationItem;
 window.renderFriendItem = renderFriendItem;
 window.renderFriendRequestItem = renderFriendRequestItem;
 window.renderSearchResultItem = renderSearchResultItem;
 window.addFriend = addFriend;
 window.acceptRequest = acceptRequest;
+window.resetSidebarInitialLoadState = resetSidebarInitialLoadState;

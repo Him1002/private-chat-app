@@ -1,3 +1,26 @@
+function parseUtcTimestamp(input) {
+    if (!input) return null;
+    if (input instanceof Date) return Number.isNaN(input.getTime()) ? null : input;
+    if (typeof input === "number") {
+        const d = new Date(input);
+        return Number.isNaN(d.getTime()) ? null : d;
+    }
+    if (typeof input !== "string") return null;
+    const str = input.trim();
+    if (!str) return null;
+
+    let normalized = str;
+    const hasTime = /[T\s]\d{2}:\d{2}/.test(str);
+    if (hasTime) {
+        const hasTimezone = /[zZ]$/.test(str) || /[+-]\d{2}(?::?\d{2})?$/.test(str);
+        if (!hasTimezone) {
+            normalized = str.replace(/\s+/, "T") + "Z";
+        }
+    }
+    const d = new Date(normalized);
+    return Number.isNaN(d.getTime()) ? null : d;
+}
+
 function showToast(msg, type = "normal") {
     const container = document.getElementById("toast-container");
     const div = document.createElement("div");
@@ -15,7 +38,8 @@ function showToast(msg, type = "normal") {
 
 function formatLastSeen(isoStr) {
     if (!isoStr) return "Offline";
-    const date = new Date(isoStr + "Z");
+    const date = parseUtcTimestamp(isoStr);
+    if (!date) return "Offline";
     const now = new Date();
     const diffSeconds = Math.floor((now - date) / 1000);
     if (diffSeconds < 60) return "Online";
@@ -25,9 +49,8 @@ function formatLastSeen(isoStr) {
 }
 
 function formatMessageTimestamp(timestamp) {
-    if (!timestamp) return "";
-    const date = new Date(timestamp);
-    if (Number.isNaN(date.getTime())) return "";
+    const date = parseUtcTimestamp(timestamp);
+    if (!date) return "";
 
     const day = String(date.getDate()).padStart(2, "0");
     const month = String(date.getMonth() + 1).padStart(2, "0");
@@ -41,6 +64,82 @@ function formatMessageTimestamp(timestamp) {
     hours = hours ? hours : 12;
 
     return `${day}/${month}/${year} ${String(hours).padStart(2, "0")}:${minutes}:${seconds} ${meridiem}`;
+}
+
+function formatCompactMessageTime(timestamp) {
+    const date = parseUtcTimestamp(timestamp);
+    if (!date) return "";
+
+    let hours = date.getHours();
+    const minutes = String(date.getMinutes()).padStart(2, "0");
+    const seconds = String(date.getSeconds()).padStart(2, "0");
+    const meridiem = hours >= 12 ? "PM" : "AM";
+    hours = hours % 12 || 12;
+
+    return `${String(hours).padStart(2, "0")}:${minutes}:${seconds} ${meridiem}`;
+}
+
+function formatDateSeparator(isoStr, customNow) {
+    const date = parseUtcTimestamp(isoStr);
+    if (!date) return "";
+
+    const now = customNow instanceof Date && !Number.isNaN(customNow.getTime()) ? customNow : new Date();
+
+    const isToday = date.getFullYear() === now.getFullYear() &&
+                    date.getMonth() === now.getMonth() &&
+                    date.getDate() === now.getDate();
+    if (isToday) return "Today";
+
+    const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+    const isYesterday = date.getFullYear() === yesterday.getFullYear() &&
+                        date.getMonth() === yesterday.getMonth() &&
+                        date.getDate() === yesterday.getDate();
+    if (isYesterday) return "Yesterday";
+
+    const months = [
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December"
+    ];
+    const day = String(date.getDate()).padStart(2, "0");
+    const monthStr = months[date.getMonth()];
+    const year = date.getFullYear();
+
+    return `${day} ${monthStr} ${year}`;
+}
+
+function formatConversationTimestamp(isoStr, customNow) {
+    const date = parseUtcTimestamp(isoStr);
+    if (!date) return "";
+
+    const now = customNow instanceof Date && !Number.isNaN(customNow.getTime()) ? customNow : new Date();
+    const isToday = date.getFullYear() === now.getFullYear() &&
+                    date.getMonth() === now.getMonth() &&
+                    date.getDate() === now.getDate();
+
+    if (isToday) {
+        let hours = date.getHours();
+        const minutes = String(date.getMinutes()).padStart(2, "0");
+        const ampm = hours >= 12 ? "PM" : "AM";
+        hours = hours % 12 || 12;
+        return `${hours}:${minutes} ${ampm}`;
+    }
+
+    const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+    const isYesterday = date.getFullYear() === yesterday.getFullYear() &&
+                        date.getMonth() === yesterday.getMonth() &&
+                        date.getDate() === yesterday.getDate();
+
+    if (isYesterday) {
+        return "Yesterday";
+    }
+
+    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const day = date.getDate();
+    const monthStr = months[date.getMonth()];
+    if (date.getFullYear() === now.getFullYear()) {
+        return `${day} ${monthStr}`;
+    }
+    return `${day} ${monthStr} ${date.getFullYear()}`;
 }
 
 function escapeHtml(str) {
@@ -87,7 +186,47 @@ function sanitizeMediaUrl(url) {
     return "";
 }
 
-function handleEnter(e) { if (e.key === "Enter") send(); }
+function isMobileComposerEnvironment() {
+    if (typeof window === "undefined") return false;
+    if (typeof window.matchMedia === "function") {
+        try {
+            if (window.matchMedia("(pointer: coarse)").matches) return true;
+            if (window.matchMedia("(hover: none)").matches && window.innerWidth <= 1024) return true;
+        } catch (_) {}
+    }
+    if (
+        typeof navigator !== "undefined" &&
+        typeof navigator.maxTouchPoints === "number" &&
+        navigator.maxTouchPoints > 0 &&
+        window.innerWidth <= 1024
+    ) {
+        return true;
+    }
+    return false;
+}
+
+function handleEnter(e) {
+    if (!e) return;
+    const isEnterKey = e.key === "Enter" || e.keyCode === 13;
+    if (!isEnterKey) return;
+
+    const isComposing =
+        Boolean(e.isComposing) ||
+        e.keyCode === 229 ||
+        e.which === 229 ||
+        (typeof isComposerCompositionActive === "function" && isComposerCompositionActive());
+    if (isComposing) return;
+
+    if (e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return;
+    if (isMobileComposerEnvironment()) return;
+
+    if (typeof e.preventDefault === "function") {
+        e.preventDefault();
+    }
+    if (typeof send === "function") {
+        send();
+    }
+}
 
 const secureMediaCache = new Map();
 const pendingMediaRequests = new Map();
@@ -185,6 +324,38 @@ function getDocTypeDetails(filename) {
             return { icon: "📙", badge: "PPTX", canOpen: false };
         default:
             return { icon: "📎", badge: "FILE", canOpen: false };
+    }
+}
+
+const DOC_SVG_ICONS = {
+    doc: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg>',
+    sheet: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><line x1="3" y1="9" x2="21" y2="9"></line><line x1="3" y1="15" x2="21" y2="15"></line><line x1="9" y1="3" x2="9" y2="21"></line></svg>',
+    slides: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect><line x1="8" y1="21" x2="16" y2="21"></line><line x1="12" y1="17" x2="12" y2="21"></line></svg>',
+    code: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><polyline points="10 13 8 15 10 17"></polyline><polyline points="14 13 16 15 14 17"></polyline></svg>',
+    file: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg>',
+};
+
+function getMessageDocTypeDetails(filename) {
+    const clean = (filename || "").split("?")[0];
+    const dotIdx = clean.lastIndexOf(".");
+    const ext = dotIdx !== -1 ? clean.slice(dotIdx).toLowerCase() : "";
+    switch (ext) {
+        case ".pdf":
+            return { typeKey: "pdf", badge: "PDF", canOpen: true, svg: DOC_SVG_ICONS.doc };
+        case ".txt":
+            return { typeKey: "txt", badge: "TXT", canOpen: true, svg: DOC_SVG_ICONS.doc };
+        case ".csv":
+            return { typeKey: "csv", badge: "CSV", canOpen: true, svg: DOC_SVG_ICONS.sheet };
+        case ".json":
+            return { typeKey: "json", badge: "JSON", canOpen: true, svg: DOC_SVG_ICONS.code };
+        case ".docx":
+            return { typeKey: "docx", badge: "DOCX", canOpen: false, svg: DOC_SVG_ICONS.doc };
+        case ".xlsx":
+            return { typeKey: "xlsx", badge: "XLSX", canOpen: false, svg: DOC_SVG_ICONS.sheet };
+        case ".pptx":
+            return { typeKey: "pptx", badge: "PPTX", canOpen: false, svg: DOC_SVG_ICONS.slides };
+        default:
+            return { typeKey: "file", badge: "FILE", canOpen: false, svg: DOC_SVG_ICONS.file };
     }
 }
 
@@ -288,21 +459,56 @@ function parseYouTubeVideo(text) {
     return null;
 }
 
+function resetViewportScroll() {
+    if (typeof window !== "undefined") {
+        if (typeof window.scrollTo === "function" && (window.scrollY !== 0 || window.scrollX !== 0)) {
+            window.scrollTo(0, 0);
+        }
+    }
+    if (typeof document !== "undefined") {
+        if (document.documentElement && (document.documentElement.scrollTop !== 0 || document.documentElement.scrollLeft !== 0)) {
+            document.documentElement.scrollTop = 0;
+            document.documentElement.scrollLeft = 0;
+        }
+        if (document.body && (document.body.scrollTop !== 0 || document.body.scrollLeft !== 0)) {
+            document.body.scrollTop = 0;
+            document.body.scrollLeft = 0;
+        }
+    }
+}
+
+if (typeof window !== "undefined") {
+    window.parseUtcTimestamp = parseUtcTimestamp;
+    window.formatConversationTimestamp = formatConversationTimestamp;
+    window.formatCompactMessageTime = formatCompactMessageTime;
+    window.formatDateSeparator = formatDateSeparator;
+    window.resetViewportScroll = resetViewportScroll;
+    window.getMessageDocTypeDetails = getMessageDocTypeDetails;
+    window.isMobileComposerEnvironment = isMobileComposerEnvironment;
+}
+
 if (typeof module !== "undefined" && module.exports) {
     module.exports = {
+        parseUtcTimestamp,
         escapeHtml,
         sanitizeMediaUrl,
         formatMessageTimestamp,
+        formatCompactMessageTime,
+        formatConversationTimestamp,
+        formatDateSeparator,
         formatLastSeen,
         showToast,
+        isMobileComposerEnvironment,
         handleEnter,
         formatFileSize,
         seedSecureMediaCache,
         revokeSecureMediaCache,
         fetchSecureMediaBlobUrl,
         getDocTypeDetails,
+        getMessageDocTypeDetails,
         parseYouTubeVideo,
-        parseYouTubeTimestamp
+        parseYouTubeTimestamp,
+        resetViewportScroll
     };
 }
 

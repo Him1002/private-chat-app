@@ -68,6 +68,12 @@ async function handleAuth() {
 }
 
 function logout() {
+    if (typeof resetViewportScroll === "function") {
+        resetViewportScroll();
+    } else if (typeof window !== "undefined" && typeof window.resetViewportScroll === "function") {
+        window.resetViewportScroll();
+    }
+
     // 1. Invalidate active session generation immediately so all in-flight asynchronous requests are discarded
     if (typeof window !== "undefined" && typeof window.invalidateSessionGeneration === "function") {
         window.invalidateSessionGeneration();
@@ -134,6 +140,9 @@ function logout() {
     // 4. 💨 SECURITY WIPE: Clear sensitive HTML
     document.getElementById("list-area").innerHTML = ""; // Wipe contacts
     document.getElementById("messages").innerHTML = "";  // Wipe chat history
+    if (typeof resetMessageScrollState === "function") {
+        resetMessageScrollState();
+    }
     const peopleContacts = document.getElementById("people-contacts-list");
     if (peopleContacts) peopleContacts.innerHTML = "";
     const peopleRequests = document.getElementById("people-requests-list");

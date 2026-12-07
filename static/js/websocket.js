@@ -17,7 +17,15 @@ function connectWebSocket() {
         if (currentFriend) {
             if (typeof beginMessageHistoryHydration === "function") {
                 const msgBox = typeof document !== "undefined" ? document.getElementById("messages") : null;
+                const paginatedActive = Boolean(typeof getPaginationFetch === "function" && getPaginationFetch());
+                const isInitialUnsettled = Boolean(
+                    paginatedActive &&
+                    typeof messagePaginationState !== "undefined" &&
+                    messagePaginationState.friendUsername === currentFriend &&
+                    (messagePaginationState.initialPending || !messagePaginationState.initialCoordComplete)
+                );
                 const hasExistingMessages = Boolean(
+                    !isInitialUnsettled &&
                     msgBox &&
                     typeof messageScrollState !== "undefined" &&
                     messageScrollState.friendUsername === currentFriend &&
@@ -25,7 +33,13 @@ function connectWebSocket() {
                 );
                 beginMessageHistoryHydration(currentFriend, hasExistingMessages ? "reconnect" : "initial");
             }
-            sendSocketPayload({ type: "join", room: currentFriend });
+            if (typeof handleWebSocketConnectedForRoom === "function") {
+                handleWebSocketConnectedForRoom(currentFriend);
+            }
+            const joinPayload = typeof buildJoinRoomPayload === "function"
+                ? buildJoinRoomPayload(currentFriend)
+                : { type: "join", room: currentFriend };
+            sendSocketPayload(joinPayload);
         }
     };
 
@@ -33,6 +47,9 @@ function connectWebSocket() {
 
     ws.onclose = () => {
         ws = null;
+        if (typeof handleWebSocketDisconnected === "function") {
+            handleWebSocketDisconnected();
+        }
         if (shouldReconnectWs && token) {
             reconnectTimer = setTimeout(connectWebSocket, 3000);
         }
@@ -55,6 +72,10 @@ function disconnectWebSocket() {
         ws.onclose = null;
         ws.close();
         ws = null;
+    }
+
+    if (typeof handleWebSocketDisconnected === "function") {
+        handleWebSocketDisconnected();
     }
 }
 
@@ -160,6 +181,10 @@ function handleSocketMessage(e) {
     } else if (data.type === "reaction_update") {
         if (typeof updateMessageReactions === "function") {
             updateMessageReactions(data.message_id, data.reactions || []);
+        }
+    } else if (data.type === "room_joined") {
+        if (typeof handleRoomJoinedAck === "function") {
+            handleRoomJoinedAck(data);
         }
     } else if (data.type === "error") {
         showToast(data.message || "Chat error", "error");

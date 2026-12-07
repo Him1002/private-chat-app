@@ -1,6 +1,6 @@
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -58,6 +58,34 @@ def get_chat_history(
         return chat_service.get_chat_history(db, current_user, friend_username)
     except chat_service.NotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.get("/chat/history/{friend_username}/paginated")
+def get_chat_history_paginated(
+    friend_username: str,
+    limit: int = Query(chat_service.DEFAULT_PAGINATION_LIMIT, ge=1, le=chat_service.MAX_PAGINATION_LIMIT),
+    before: Optional[str] = Query(None),
+    after: Optional[str] = Query(None),
+    around_id: Optional[int] = Query(None, gt=0),
+    since_id: Optional[int] = Query(None, ge=0),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        return chat_service.get_chat_history_paginated(
+            db,
+            current_user,
+            friend_username,
+            limit=limit,
+            before=before,
+            after=after,
+            around_id=around_id,
+            since_id=since_id,
+        )
+    except chat_service.NotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except chat_service.BadRequestError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.post("/messages/{friend_username}")

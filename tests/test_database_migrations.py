@@ -271,6 +271,16 @@ class TestFreshSchemaValidation(BaseTestCase):
         self.assertIn("ix_message_reactions_message_id", reactions_indexes)
         self.assertIn("ix_message_reactions_id", reactions_indexes)
 
+        messages_indexes = {idx["name"]: idx["column_names"] for idx in inspector.get_indexes("messages")}
+        self.assertEqual(
+            messages_indexes.get("ix_messages_sender_receiver_ts_id"),
+            ["sender_id", "receiver_id", "timestamp", "id"],
+        )
+        self.assertEqual(
+            messages_indexes.get("ix_messages_sender_receiver_id"),
+            ["sender_id", "receiver_id", "id"],
+        )
+
 
 # ==============================================================================
 # 3. Reply Foreign Key Regression
@@ -743,6 +753,11 @@ class TestMigrationExecutionSafety(unittest.TestCase):
         tables = {row[0] for row in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         self.assertIn("message_reactions", tables, "message_reactions table must exist after migration")
 
+        # Verify composite pagination indexes exist on messages
+        msg_indexes = {row[1] for row in cur.execute("PRAGMA index_list(messages)").fetchall()}
+        self.assertIn("ix_messages_sender_receiver_ts_id", msg_indexes)
+        self.assertIn("ix_messages_sender_receiver_id", msg_indexes)
+
         conn.close()
 
         # 2. Downgrade to base
@@ -752,6 +767,9 @@ class TestMigrationExecutionSafety(unittest.TestCase):
         cur = conn.cursor()
         base_revs = cur.execute("SELECT version_num FROM alembic_version").fetchall()
         self.assertEqual(len(base_revs), 0, "alembic_version must be empty after full downgrade to base")
+        base_msg_indexes = {row[1] for row in cur.execute("PRAGMA index_list(messages)").fetchall()}
+        self.assertNotIn("ix_messages_sender_receiver_ts_id", base_msg_indexes)
+        self.assertNotIn("ix_messages_sender_receiver_id", base_msg_indexes)
         conn.close()
 
         # 3. Re-upgrade to head (idempotence verification)

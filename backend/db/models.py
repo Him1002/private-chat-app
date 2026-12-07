@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, ForeignKey, DateTime, Boolean, UniqueConstraint
+from sqlalchemy import Column, Integer, String, ForeignKey, DateTime, Boolean, UniqueConstraint, Index
 from backend.db.database import Base
 from sqlalchemy.orm import relationship, backref
 from datetime import datetime, UTC
@@ -52,6 +52,11 @@ class Message(Base):
 
     # ORM relationship to access reactions on this message.
     reactions = relationship("MessageReaction", back_populates="message", cascade="all, delete-orphan")
+
+    __table_args__ = (
+        Index("ix_messages_sender_receiver_ts_id", "sender_id", "receiver_id", "timestamp", "id"),
+        Index("ix_messages_sender_receiver_id", "sender_id", "receiver_id", "id"),
+    )
 
 
 class MessageReaction(Base):

@@ -1,9 +1,13 @@
+import base64
+import binascii
+import json
 import os
+import re
 from datetime import datetime, timezone
-from typing import List, Dict, Optional, Tuple
+from typing import Callable, List, Dict, Optional, Tuple, TypeVar
 
-from sqlalchemy import or_
-from sqlalchemy.orm import Session
+from sqlalchemy import func, or_, select, tuple_, union_all
+from sqlalchemy.orm import Session, joinedload
 
 from backend.core.config import settings
 from backend.db.models import Message, User
@@ -194,7 +198,7 @@ def get_chat_messages(db: Session, current_user: User, friend_username: str) -> 
                 (Message.sender_id == friend.id) & (Message.receiver_id == current_user.id),
             )
         )
-        .order_by(Message.timestamp.asc())
+        .order_by(Message.timestamp.asc(), Message.id.asc())
         .all()
     )
 
@@ -436,6 +440,397 @@ def get_chat_history(db: Session, current_user: User, friend_username: str) -> L
         _message_to_dict(message, current_user, friend, reactions=reactions_map.get(message.id, []))
         for message in messages
     ]
+
+
+DEFAULT_PAGINATION_LIMIT = 50
+MAX_PAGINATION_LIMIT = 100
+_CURSOR_B64_PATTERN = re.compile(r"^[A-Za-z0-9_-]+=*$")
+_T = TypeVar("_T")
+
+
+def _normalize_utc_naive(timestamp: datetime) -> datetime:
+    """Normalize a datetime to naive UTC matching SQLite's stored DateTime representation."""
+    if timestamp.tzinfo is not None:
+        return timestamp.astimezone(timezone.utc).replace(tzinfo=None)
+    return timestamp
+
+
+def encode_pagination_cursor(timestamp: datetime, message_id: int) -> str:
+    """Encode a composite (timestamp, id) cursor as unpadded URL-safe base64 JSON."""
+    if isinstance(message_id, bool) or not isinstance(message_id, int) or message_id <= 0:
+        raise BadRequestError("Invalid cursor message id")
+    normalized_ts = _normalize_utc_naive(timestamp)
+    payload = json.dumps(
+        {"ts": normalized_ts.isoformat(timespec="microseconds"), "id": message_id},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def decode_pagination_cursor(cursor: str) -> Tuple[datetime, int]:
+    """Decode and validate an opaque URL-safe base64 (timestamp, id) cursor."""
+    if not isinstance(cursor, str):
+        raise BadRequestError("Invalid pagination cursor")
+    token = cursor.strip()
+    if not token or not _CURSOR_B64_PATTERN.match(token):
+        raise BadRequestError("Invalid pagination cursor")
+
+    padded = token + ("=" * (-len(token) % 4))
+    try:
+        raw_bytes = base64.urlsafe_b64decode(padded.encode("ascii"))
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        raise BadRequestError("Invalid pagination cursor")
+
+    if not isinstance(data, dict) or set(data.keys()) != {"ts", "id"}:
+        raise BadRequestError("Invalid pagination cursor")
+
+    raw_id = data.get("id")
+    if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id <= 0:
+        raise BadRequestError("Invalid pagination cursor")
+
+    raw_ts = data.get("ts")
+    if not isinstance(raw_ts, str):
+        raise BadRequestError("Invalid pagination cursor")
+    ts_str = raw_ts.strip()
+    if not ts_str or ("T" not in ts_str and " " not in ts_str):
+        raise BadRequestError("Invalid pagination cursor")
+    if ts_str.endswith(("Z", "z")):
+        ts_str = ts_str[:-1] + "+00:00"
+
+    try:
+        parsed_ts = datetime.fromisoformat(ts_str)
+    except ValueError:
+        raise BadRequestError("Invalid pagination cursor")
+
+    return _normalize_utc_naive(parsed_ts), raw_id
+
+
+def _with_sqlite_read_snapshot(db: Session, fn: Callable[[], _T]) -> _T:
+    """Execute read queries inside a single SQLite DEFERRED snapshot when not already in a transaction."""
+    sa_conn = db.connection()
+    started_tx = False
+    if sa_conn.dialect.name == "sqlite":
+        driver_conn = getattr(sa_conn.connection, "driver_connection", None)
+        if driver_conn is not None and not getattr(driver_conn, "in_transaction", True):
+            sa_conn.exec_driver_sql("BEGIN DEFERRED")
+            started_tx = True
+    try:
+        return fn()
+    finally:
+        if started_tx:
+            sa_conn.exec_driver_sql("ROLLBACK")
+
+
+def _build_timeline_union_stmt(
+    user_id: int,
+    friend_id: int,
+    limit_plus_one: int,
+    *,
+    cursor: Optional[Tuple[datetime, int]] = None,
+    direction: str = "desc",
+):
+    """Build a flat UNION ALL keyset query over (sender_id, receiver_id, timestamp, id)."""
+    q_sent = select(Message.id, Message.timestamp).where(
+        Message.sender_id == user_id,
+        Message.receiver_id == friend_id,
+    )
+    q_recv = select(Message.id, Message.timestamp).where(
+        Message.sender_id == friend_id,
+        Message.receiver_id == user_id,
+    )
+
+    if cursor is not None:
+        if direction == "desc":
+            q_sent = q_sent.where(tuple_(Message.timestamp, Message.id) < cursor)
+            q_recv = q_recv.where(tuple_(Message.timestamp, Message.id) < cursor)
+        else:
+            q_sent = q_sent.where(tuple_(Message.timestamp, Message.id) > cursor)
+            q_recv = q_recv.where(tuple_(Message.timestamp, Message.id) > cursor)
+
+    combined = union_all(q_sent, q_recv)
+    if direction == "desc":
+        return combined.order_by(Message.timestamp.desc(), Message.id.desc()).limit(limit_plus_one)
+    return combined.order_by(Message.timestamp.asc(), Message.id.asc()).limit(limit_plus_one)
+
+
+def _build_since_id_union_stmt(
+    user_id: int,
+    friend_id: int,
+    since_id: int,
+    limit_plus_one: int,
+):
+    """Build a flat UNION ALL insertion-ID query over (sender_id, receiver_id, id)."""
+    q_sent = select(Message.id).where(
+        Message.sender_id == user_id,
+        Message.receiver_id == friend_id,
+        Message.id > since_id,
+    )
+    q_recv = select(Message.id).where(
+        Message.sender_id == friend_id,
+        Message.receiver_id == user_id,
+        Message.id > since_id,
+    )
+    return union_all(q_sent, q_recv).order_by(Message.id.asc()).limit(limit_plus_one)
+
+
+def _fetch_sorted_orm_messages(db: Session, message_ids: List[int]) -> List[Message]:
+    """Fetch ORM Message rows with eager reply_to and sort chronologically by (timestamp, id)."""
+    if not message_ids:
+        return []
+    rows = (
+        db.query(Message)
+        .options(joinedload(Message.reply_to))
+        .filter(Message.id.in_(message_ids))
+        .all()
+    )
+    rows.sort(key=lambda m: (_normalize_utc_naive(m.timestamp), m.id))
+    return rows
+
+
+def _serialize_paginated_messages(
+    db: Session,
+    current_user: User,
+    friend: User,
+    messages: List[Message],
+) -> List[Dict]:
+    """Serialize a list of ORM messages with batch-loaded reactions."""
+    if not messages:
+        return []
+    message_ids = [m.id for m in messages]
+    reactions_map = reaction_service.get_reactions_for_messages(db, message_ids)
+    return [
+        _message_to_dict(message, current_user, friend, reactions=reactions_map.get(message.id, []))
+        for message in messages
+    ]
+
+
+def _get_conversation_max_id(db: Session, user_id: int, friend_id: int) -> int:
+    """Return the maximum Message.id across both directions of the conversation, or 0 if empty."""
+    max_sent = (
+        db.query(func.max(Message.id))
+        .filter(Message.sender_id == user_id, Message.receiver_id == friend_id)
+        .scalar()
+        or 0
+    )
+    max_recv = (
+        db.query(func.max(Message.id))
+        .filter(Message.sender_id == friend_id, Message.receiver_id == user_id)
+        .scalar()
+        or 0
+    )
+    return max(int(max_sent), int(max_recv))
+
+
+def get_chat_history_paginated(
+    db: Session,
+    current_user: User,
+    friend_username: str,
+    *,
+    limit: int = DEFAULT_PAGINATION_LIMIT,
+    before: Optional[str] = None,
+    after: Optional[str] = None,
+    around_id: Optional[int] = None,
+    since_id: Optional[int] = None,
+) -> Dict:
+    """Retrieve paginated conversation history using composite (timestamp, id) cursors or since_id."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > MAX_PAGINATION_LIMIT:
+        raise BadRequestError(f"limit must be between 1 and {MAX_PAGINATION_LIMIT}")
+
+    active_modes = sum(
+        param is not None for param in (before, after, around_id, since_id)
+    )
+    if active_modes > 1:
+        raise BadRequestError("Only one of before, after, around_id, or since_id may be provided")
+
+    friend = get_chat_friend(db, current_user, friend_username)
+
+    if before is not None:
+        cursor = decode_pagination_cursor(before)
+        stmt = _build_timeline_union_stmt(
+            current_user.id,
+            friend.id,
+            limit + 1,
+            cursor=cursor,
+            direction="desc",
+        )
+        raw_rows = db.execute(stmt).all()
+        has_more = len(raw_rows) > limit
+        selected_ids = [row_id for row_id, _ in raw_rows[:limit]]
+        messages = _fetch_sorted_orm_messages(db, selected_ids)
+        serialized = _serialize_paginated_messages(db, current_user, friend, messages)
+        next_cursor = (
+            encode_pagination_cursor(messages[0].timestamp, messages[0].id)
+            if has_more and messages
+            else None
+        )
+        return {
+            "messages": serialized,
+            "has_more": has_more,
+            "next_cursor": next_cursor,
+            "has_newer": False,
+            "newer_cursor": None,
+            "snapshot_since_id": None,
+            "next_since_id": None,
+        }
+
+    if after is not None:
+        cursor = decode_pagination_cursor(after)
+        stmt = _build_timeline_union_stmt(
+            current_user.id,
+            friend.id,
+            limit + 1,
+            cursor=cursor,
+            direction="asc",
+        )
+        raw_rows = db.execute(stmt).all()
+        has_newer = len(raw_rows) > limit
+        selected_ids = [row_id for row_id, _ in raw_rows[:limit]]
+        messages = _fetch_sorted_orm_messages(db, selected_ids)
+        serialized = _serialize_paginated_messages(db, current_user, friend, messages)
+        newer_cursor = (
+            encode_pagination_cursor(messages[-1].timestamp, messages[-1].id)
+            if has_newer and messages
+            else None
+        )
+        return {
+            "messages": serialized,
+            "has_more": False,
+            "next_cursor": None,
+            "has_newer": has_newer,
+            "newer_cursor": newer_cursor,
+            "snapshot_since_id": None,
+            "next_since_id": None,
+        }
+
+    if around_id is not None:
+        if isinstance(around_id, bool) or not isinstance(around_id, int) or around_id <= 0:
+            raise BadRequestError("Invalid around_id")
+
+        def _load_around_snapshot():
+            target = (
+                db.query(Message)
+                .options(joinedload(Message.reply_to))
+                .filter(Message.id == around_id)
+                .first()
+            )
+            if not target or {target.sender_id, target.receiver_id} != {current_user.id, friend.id}:
+                raise NotFoundError("Message not found")
+
+            target_cursor = (_normalize_utc_naive(target.timestamp), target.id)
+            older_count = (limit - 1) // 2
+            newer_count = limit - 1 - older_count
+
+            older_stmt = _build_timeline_union_stmt(
+                current_user.id,
+                friend.id,
+                older_count + 1,
+                cursor=target_cursor,
+                direction="desc",
+            )
+            older_raw = db.execute(older_stmt).all()
+            has_more = len(older_raw) > older_count
+            older_ids = [row_id for row_id, _ in older_raw[:older_count]]
+
+            newer_stmt = _build_timeline_union_stmt(
+                current_user.id,
+                friend.id,
+                newer_count + 1,
+                cursor=target_cursor,
+                direction="asc",
+            )
+            newer_raw = db.execute(newer_stmt).all()
+            has_newer = len(newer_raw) > newer_count
+            newer_ids = [row_id for row_id, _ in newer_raw[:newer_count]]
+
+            selected_ids = older_ids + [target.id] + newer_ids
+            messages = _fetch_sorted_orm_messages(db, selected_ids)
+            serialized = _serialize_paginated_messages(db, current_user, friend, messages)
+            return messages, serialized, has_more, has_newer
+
+        messages, serialized, has_more, has_newer = _with_sqlite_read_snapshot(db, _load_around_snapshot)
+        next_cursor = (
+            encode_pagination_cursor(messages[0].timestamp, messages[0].id)
+            if has_more and messages
+            else None
+        )
+        newer_cursor = (
+            encode_pagination_cursor(messages[-1].timestamp, messages[-1].id)
+            if has_newer and messages
+            else None
+        )
+        return {
+            "messages": serialized,
+            "has_more": has_more,
+            "next_cursor": next_cursor,
+            "has_newer": has_newer,
+            "newer_cursor": newer_cursor,
+            "snapshot_since_id": None,
+            "next_since_id": None,
+        }
+
+    if since_id is not None:
+        if isinstance(since_id, bool) or not isinstance(since_id, int) or since_id < 0:
+            raise BadRequestError("Invalid since_id")
+
+        def _load_since_id_snapshot():
+            stmt = _build_since_id_union_stmt(
+                current_user.id,
+                friend.id,
+                since_id,
+                limit + 1,
+            )
+            raw_ids = [row_id for (row_id,) in db.execute(stmt).all()]
+            has_newer = len(raw_ids) > limit
+            selected_ids = raw_ids[:limit]
+            next_since_id = max(selected_ids) if selected_ids else None
+            messages = _fetch_sorted_orm_messages(db, selected_ids)
+            serialized = _serialize_paginated_messages(db, current_user, friend, messages)
+            return serialized, has_newer, next_since_id
+
+        serialized, has_newer, next_since_id = _with_sqlite_read_snapshot(db, _load_since_id_snapshot)
+        return {
+            "messages": serialized,
+            "has_more": False,
+            "next_cursor": None,
+            "has_newer": has_newer,
+            "newer_cursor": None,
+            "snapshot_since_id": None,
+            "next_since_id": next_since_id,
+        }
+
+    # Initial mode: latest `limit` messages + consistent snapshot_since_id
+    def _load_initial_snapshot():
+        snapshot_since_id = _get_conversation_max_id(db, current_user.id, friend.id)
+        stmt = _build_timeline_union_stmt(
+            current_user.id,
+            friend.id,
+            limit + 1,
+            cursor=None,
+            direction="desc",
+        )
+        raw_rows = db.execute(stmt).all()
+        has_more = len(raw_rows) > limit
+        selected_ids = [row_id for row_id, _ in raw_rows[:limit]]
+        messages = _fetch_sorted_orm_messages(db, selected_ids)
+        serialized = _serialize_paginated_messages(db, current_user, friend, messages)
+        return messages, serialized, has_more, snapshot_since_id
+
+    messages, serialized, has_more, snapshot_since_id = _with_sqlite_read_snapshot(db, _load_initial_snapshot)
+    next_cursor = (
+        encode_pagination_cursor(messages[0].timestamp, messages[0].id)
+        if has_more and messages
+        else None
+    )
+    return {
+        "messages": serialized,
+        "has_more": has_more,
+        "next_cursor": next_cursor,
+        "has_newer": False,
+        "newer_cursor": None,
+        "snapshot_since_id": snapshot_since_id,
+        "next_since_id": None,
+    }
 
 
 def send_message(

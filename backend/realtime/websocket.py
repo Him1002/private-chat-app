@@ -486,6 +486,26 @@ async def websocket_endpoint(websocket: WebSocket,
                     }))
                     continue
 
+                include_history_raw = data.get("include_history")
+                if include_history_raw is not None and not isinstance(include_history_raw, bool):
+                    await websocket.send_text(json.dumps({
+                        "type": "error",
+                        "message": "include_history must be a boolean",
+                    }))
+                    continue
+                include_history = True if include_history_raw is None else include_history_raw
+
+                join_id_raw = data.get("join_id")
+                join_id = None
+                if join_id_raw is not None:
+                    if not isinstance(join_id_raw, str) or not join_id_raw.strip() or len(join_id_raw.strip()) > 128:
+                        await websocket.send_text(json.dumps({
+                            "type": "error",
+                            "message": "Invalid join_id",
+                        }))
+                        continue
+                    join_id = join_id_raw.strip()
+
                 friend_username = friend_username.strip()
 
                 try:
@@ -509,18 +529,29 @@ async def websocket_endpoint(websocket: WebSocket,
                 active_viewing_room[websocket] = room_id
                 socket_visibility[websocket] = True
 
-                _, history_messages = chat_service.get_chat_messages(db, user, friend_username)
+                if include_history:
+                    _, history_messages = chat_service.get_chat_messages(db, user, friend_username)
 
-                # Batch-load reactions for all history messages
-                history_msg_ids = [m.id for m in history_messages]
-                reactions_map = reaction_service.get_reactions_for_messages(db, history_msg_ids)
+                    # Batch-load reactions for all history messages
+                    history_msg_ids = [m.id for m in history_messages]
+                    reactions_map = reaction_service.get_reactions_for_messages(db, history_msg_ids)
 
-                for message in history_messages:
-                    msg_reactions = reactions_map.get(message.id, [])
-                    payload = chat_service.serialize_message_for_websocket(
-                        message, user, friend, reactions=msg_reactions,
-                    )
-                    await websocket.send_text(json.dumps(payload))
+                    for message in history_messages:
+                        msg_reactions = reactions_map.get(message.id, [])
+                        payload = chat_service.serialize_message_for_websocket(
+                            message, user, friend, reactions=msg_reactions,
+                        )
+                        await websocket.send_text(json.dumps(payload))
+                else:
+                    ack_payload = {
+                        "type": "room_joined",
+                        "room": friend.username,
+                        "room_id": room_id,
+                        "include_history": False,
+                    }
+                    if join_id is not None:
+                        ack_payload["join_id"] = join_id
+                    await websocket.send_text(json.dumps(ack_payload))
 
                 newly_read_messages = chat_service.mark_conversation_messages_read(db, user, friend)
                 if newly_read_messages:

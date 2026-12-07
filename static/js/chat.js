@@ -4,6 +4,12 @@ const FLOATING_DATE_FADE_MS = 1100;
 const PROGRAMMATIC_SCROLL_IDLE_MS = 120;
 const PROGRAMMATIC_SCROLL_MAX_MS = 800;
 const MAX_BOTTOM_PIN_CATCHUP_ATTEMPTS = 5;
+const HISTORY_PAGE_SIZE = 50;
+const HISTORY_TOP_SCROLL_THRESHOLD = 120;
+const HISTORY_BOTTOM_DETACH_SCROLL_THRESHOLD = 120;
+const INITIAL_HISTORY_LOADER_DELAY_MS = 120;
+const NEARBY_TARGET_MAX_PAGES = 4;
+const MAX_PENDING_EVENT_BUFFER = 500;
 
 const messageScrollState = {
     friendUsername: null,
@@ -18,8 +24,15 @@ const messageScrollState = {
     scrollRafId: null,
     bottomPinRafId: null,
     pendingScrollEvalKind: "none", // "none" | "programmatic" | "user"
+    pendingSuppressDatePill: false,
     bottomPinCatchupCount: 0,
     isListenersInitialized: false,
+    targetNavigation: {
+        active: false,
+        targetElement: null,
+        convToken: 0,
+        repositionRafId: null
+    },
     programmaticScroll: {
         active: false,
         kind: "none", // "none" | "pin-bottom" | "jump-target" | "restore-scroll"
@@ -27,9 +40,57 @@ const messageScrollState = {
         targetScrollTop: null,
         targetElement: null,
         isSmooth: false,
+        suppressDatePill: false,
         idleTimer: null,
         maxTimer: null
     }
+};
+
+const messagePaginationState = {
+    friendUsername: null,
+    conversationToken: 0,
+    windowToken: 0,
+    initialPending: false,
+    initialSuccess: false,
+    initialError: false,
+    initialLoaderTimer: null,
+    initialController: null,
+    wsRoomJoined: false,
+    wsDisconnected: false,
+    initialCoordComplete: false,
+    isLiveSynchronized: false,
+    joinAttemptSeq: 0,
+    pendingJoinId: null,
+    pendingJoinConvToken: null,
+    deferredNavigation: null,
+    olderController: null,
+    isLoadingOlder: false,
+    olderError: false,
+    olderActiveCursor: null,
+    hasMore: false,
+    nextCursor: null,
+    newerController: null,
+    isLoadingNewer: false,
+    newerError: false,
+    newerActiveCursor: null,
+    hasNewer: false,
+    newerCursor: null,
+    snapshotSinceId: null,
+    catchupSinceId: null,
+    maxObservedId: null,
+    isCatchupRunning: false,
+    catchupPendingRerun: false,
+    catchupHasKnownGap: false,
+    catchupController: null,
+    isDetachedHistoryWindow: false,
+    liveTailBoundary: null,
+    detachedNewestBoundary: null,
+    navigationController: null,
+    isNavigatingToTarget: false,
+    pendingLiveMessages: [],
+    pendingLiveOverflow: false,
+    pendingLiveOverflowCount: 0,
+    pendingRealtimeBuffer: []
 };
 
 function prefersReducedMotion() {
@@ -99,6 +160,7 @@ function finalizeProgrammaticScroll(expectedToken) {
     ps.targetScrollTop = null;
     ps.targetElement = null;
     ps.isSmooth = false;
+    ps.suppressDatePill = false;
 
     const box = typeof document !== "undefined" ? document.getElementById("messages") : null;
     if (!box) return;
@@ -120,10 +182,19 @@ function finalizeProgrammaticScroll(expectedToken) {
         } else {
             messageScrollState.bottomPinCatchupCount = 0;
         }
-    } else if (finishedKind === "jump-target" || finishedKind === "restore-scroll") {
+    } else if (finishedKind === "jump-target") {
+        clearTargetNavigationProtection();
         // Re-evaluate pinned intent on completion without clearing unreadNewCount
         messageScrollState.bottomPinCatchupCount = 0;
         messageScrollState.isUserPinnedBottom = isMessagesNearBottom(box);
+    } else if (finishedKind === "restore-scroll") {
+        // Re-evaluate pinned intent on completion without clearing unreadNewCount
+        messageScrollState.bottomPinCatchupCount = 0;
+        if (!isTargetNavigationProtectionActive()) {
+            messageScrollState.isUserPinnedBottom = isMessagesNearBottom(box);
+        } else {
+            messageScrollState.isUserPinnedBottom = false;
+        }
     }
 }
 
@@ -136,6 +207,7 @@ function beginProgrammaticScroll(kind, options = {}) {
     ps.targetScrollTop = typeof options.targetScrollTop === "number" ? options.targetScrollTop : null;
     ps.targetElement = options.targetElement || null;
     ps.isSmooth = Boolean(options && options.smooth);
+    ps.suppressDatePill = Boolean(options && options.suppressDatePill);
     messageScrollState.pendingScrollEvalKind = "programmatic";
 
     const tokenSnapshot = ps.token;
@@ -172,6 +244,7 @@ function refreshProgrammaticScrollIdleTimer() {
 }
 
 function cancelProgrammaticScrollByUser() {
+    clearTargetNavigationProtection();
     const ps = messageScrollState.programmaticScroll;
     const hadActive = ps.active || Boolean(messageScrollState.bottomPinRafId);
     if (ps.active) {
@@ -182,12 +255,14 @@ function cancelProgrammaticScrollByUser() {
         ps.targetScrollTop = null;
         ps.targetElement = null;
         ps.isSmooth = false;
+        ps.suppressDatePill = false;
     }
     if (messageScrollState.bottomPinRafId) {
         cancelScheduledAnimationFrame(messageScrollState.bottomPinRafId);
         messageScrollState.bottomPinRafId = null;
     }
     messageScrollState.pendingScrollEvalKind = "none";
+    messageScrollState.pendingSuppressDatePill = false;
     messageScrollState.bottomPinCatchupCount = 0;
     if (hadActive && messageScrollState.hydrationMode === "initial") {
         const box = typeof document !== "undefined" ? document.getElementById("messages") : null;
@@ -202,6 +277,7 @@ function cancelProgrammaticScrollByUser() {
 }
 
 function scrollMessagesToBottom(options = {}) {
+    clearTargetNavigationProtection();
     const box = typeof document !== "undefined" ? document.getElementById("messages") : null;
     if (!box) return;
 
@@ -237,7 +313,97 @@ function scheduleBottomPin() {
     });
 }
 
+function clearTargetNavigationProtection() {
+    const tn = messageScrollState.targetNavigation;
+    if (!tn) return;
+    if (tn.repositionRafId) {
+        cancelScheduledAnimationFrame(tn.repositionRafId);
+        tn.repositionRafId = null;
+    }
+    tn.active = false;
+    tn.targetElement = null;
+    tn.convToken = 0;
+}
+
+function isTargetNavigationProtectionActive() {
+    if (typeof messagePaginationState !== "undefined" && messagePaginationState.isNavigatingToTarget) {
+        return true;
+    }
+    const ps = messageScrollState.programmaticScroll;
+    if (ps && ps.active && ps.kind === "jump-target") {
+        return true;
+    }
+    const tn = messageScrollState.targetNavigation;
+    const currentConvToken = typeof messagePaginationState !== "undefined" ? messagePaginationState.conversationToken : 0;
+    return Boolean(tn && tn.active && tn.convToken === currentConvToken);
+}
+
+function clearBottomPinIntentForTargetNavigation(targetEl = null, expectedConvToken = null) {
+    if (messageScrollState.bottomPinRafId) {
+        cancelScheduledAnimationFrame(messageScrollState.bottomPinRafId);
+        messageScrollState.bottomPinRafId = null;
+    }
+    messageScrollState.bottomPinCatchupCount = 0;
+    const ps = messageScrollState.programmaticScroll;
+    if (ps && ps.active && ps.kind === "pin-bottom") {
+        clearProgrammaticScrollTimers();
+        ps.token += 1;
+        ps.active = false;
+        ps.kind = "none";
+        ps.targetScrollTop = null;
+        ps.targetElement = null;
+        ps.isSmooth = false;
+        ps.suppressDatePill = false;
+        messageScrollState.pendingScrollEvalKind = "none";
+        messageScrollState.pendingSuppressDatePill = false;
+    }
+    messageScrollState.isUserPinnedBottom = false;
+
+    const tn = messageScrollState.targetNavigation;
+    if (tn) {
+        if (tn.repositionRafId) {
+            cancelScheduledAnimationFrame(tn.repositionRafId);
+            tn.repositionRafId = null;
+        }
+        tn.active = true;
+        tn.convToken = typeof expectedConvToken === "number"
+            ? expectedConvToken
+            : (typeof messagePaginationState !== "undefined" ? messagePaginationState.conversationToken : 0);
+        if (targetEl) {
+            tn.targetElement = targetEl;
+        }
+    }
+}
+
+function repositionProtectedTargetOnViewportResize() {
+    const tn = messageScrollState.targetNavigation;
+    if (!tn || tn.repositionRafId) return;
+    tn.repositionRafId = scheduleAnimationFrame(() => {
+        tn.repositionRafId = null;
+        if (!isTargetNavigationProtectionActive()) return;
+        const ps = messageScrollState.programmaticScroll;
+        const target = (ps && ps.active && ps.kind === "jump-target" && ps.targetElement)
+            ? ps.targetElement
+            : tn.targetElement;
+        if (!target) return;
+        const box = typeof document !== "undefined" ? document.getElementById("messages") : null;
+        if (!box) return;
+        const isAttached = typeof box.contains === "function"
+            ? box.contains(target)
+            : target.parentNode === box;
+        if (!isAttached) return;
+
+        beginProgrammaticScroll("jump-target", { targetElement: target });
+        target.scrollIntoView({ behavior: "auto", block: "center" });
+        ensureViewportScrollReset();
+    });
+}
+
 function preserveBottomPinOnViewportResize() {
+    if (isTargetNavigationProtectionActive()) {
+        repositionProtectedTargetOnViewportResize();
+        return;
+    }
     if (messageScrollState.isUserPinnedBottom) {
         scheduleBottomPin();
     }
@@ -454,7 +620,9 @@ function hideMessageScrollIndicators() {
     messageScrollState.programmaticScroll.targetScrollTop = null;
     messageScrollState.programmaticScroll.targetElement = null;
     messageScrollState.programmaticScroll.isSmooth = false;
+    messageScrollState.programmaticScroll.suppressDatePill = false;
     messageScrollState.pendingScrollEvalKind = "none";
+    messageScrollState.pendingSuppressDatePill = false;
     messageScrollState.bottomPinCatchupCount = 0;
 }
 
@@ -589,6 +757,7 @@ function beginMessageHistoryHydration(friendUsername, mode = "initial") {
     messageScrollState.hydrationMode = mode;
 
     if (mode === "initial") {
+        clearTargetNavigationProtection();
         clearProgrammaticScrollTimers();
         messageScrollState.programmaticScroll.token += 1;
         messageScrollState.programmaticScroll.active = false;
@@ -596,6 +765,7 @@ function beginMessageHistoryHydration(friendUsername, mode = "initial") {
         messageScrollState.programmaticScroll.targetScrollTop = null;
         messageScrollState.programmaticScroll.targetElement = null;
         messageScrollState.programmaticScroll.isSmooth = false;
+        messageScrollState.programmaticScroll.suppressDatePill = false;
         if (messageScrollState.scrollRafId) {
             cancelScheduledAnimationFrame(messageScrollState.scrollRafId);
             messageScrollState.scrollRafId = null;
@@ -605,6 +775,7 @@ function beginMessageHistoryHydration(friendUsername, mode = "initial") {
             messageScrollState.bottomPinRafId = null;
         }
         messageScrollState.pendingScrollEvalKind = "none";
+        messageScrollState.pendingSuppressDatePill = false;
         messageScrollState.bottomPinCatchupCount = 0;
         messageScrollState.isUserPinnedBottom = true;
         messageScrollState.floatingDateKey = "";
@@ -619,12 +790,85 @@ function beginMessageHistoryHydration(friendUsername, mode = "initial") {
     touchHistoryHydrationQuietTimer();
 }
 
+function resetMessagePaginationState() {
+    clearTargetNavigationProtection();
+    messagePaginationState.conversationToken += 1;
+    messagePaginationState.windowToken += 1;
+    if (messagePaginationState.initialLoaderTimer) {
+        clearTimeout(messagePaginationState.initialLoaderTimer);
+        messagePaginationState.initialLoaderTimer = null;
+    }
+    [
+        "initialController",
+        "olderController",
+        "newerController",
+        "catchupController",
+        "navigationController"
+    ].forEach((ctrlKey) => {
+        if (messagePaginationState[ctrlKey]) {
+            try {
+                messagePaginationState[ctrlKey].abort();
+            } catch (_) {}
+            messagePaginationState[ctrlKey] = null;
+        }
+    });
+    messagePaginationState.friendUsername = null;
+    messagePaginationState.initialPending = false;
+    messagePaginationState.initialSuccess = false;
+    messagePaginationState.initialError = false;
+    messagePaginationState.wsRoomJoined = false;
+    messagePaginationState.wsDisconnected = false;
+    messagePaginationState.initialCoordComplete = false;
+    messagePaginationState.isLiveSynchronized = false;
+    messagePaginationState.pendingJoinId = null;
+    messagePaginationState.pendingJoinConvToken = null;
+    messagePaginationState.deferredNavigation = null;
+    messagePaginationState.isLoadingOlder = false;
+    messagePaginationState.olderError = false;
+    messagePaginationState.olderActiveCursor = null;
+    messagePaginationState.hasMore = false;
+    messagePaginationState.nextCursor = null;
+    messagePaginationState.isLoadingNewer = false;
+    messagePaginationState.newerError = false;
+    messagePaginationState.newerActiveCursor = null;
+    messagePaginationState.hasNewer = false;
+    messagePaginationState.newerCursor = null;
+    messagePaginationState.snapshotSinceId = null;
+    messagePaginationState.catchupSinceId = null;
+    messagePaginationState.maxObservedId = null;
+    messagePaginationState.isCatchupRunning = false;
+    messagePaginationState.catchupPendingRerun = false;
+    messagePaginationState.catchupHasKnownGap = false;
+    messagePaginationState.isDetachedHistoryWindow = false;
+    messagePaginationState.liveTailBoundary = null;
+    messagePaginationState.detachedNewestBoundary = null;
+    messagePaginationState.isNavigatingToTarget = false;
+    messagePaginationState.pendingLiveMessages = [];
+    messagePaginationState.pendingLiveOverflow = false;
+    messagePaginationState.pendingLiveOverflowCount = 0;
+    messagePaginationState.pendingRealtimeBuffer = [];
+    if (typeof window !== "undefined") {
+        window.pendingMessageStatuses = {};
+        window.pendingMessageEdits = {};
+        window.pendingMessageDeletes = {};
+        window.pendingMessageReactions = {};
+    }
+    if (typeof hideDetachedHistoryBar === "function") {
+        hideDetachedHistoryBar();
+    }
+    if (typeof hideNewerHistoryLoader === "function") {
+        hideNewerHistoryLoader();
+    }
+}
+
 function resetMessageScrollState() {
+    clearTargetNavigationProtection();
     if (messageScrollState.hydrationSettleTimer) {
         clearTimeout(messageScrollState.hydrationSettleTimer);
         messageScrollState.hydrationSettleTimer = null;
     }
     hideMessageScrollIndicators();
+    resetMessagePaginationState();
     messageScrollState.friendUsername = null;
     messageScrollState.hydrationMode = "none";
     messageScrollState.isUserPinnedBottom = true;
@@ -639,6 +883,9 @@ function handleMessagesScroll() {
     const ps = messageScrollState.programmaticScroll;
     if (ps.active) {
         refreshProgrammaticScrollIdleTimer();
+        if (ps.suppressDatePill) {
+            messageScrollState.pendingSuppressDatePill = true;
+        }
         if (messageScrollState.pendingScrollEvalKind === "none") {
             messageScrollState.pendingScrollEvalKind = "programmatic";
         }
@@ -657,7 +904,9 @@ function handleMessagesScroll() {
         if (!box) return;
 
         const evalKind = messageScrollState.pendingScrollEvalKind;
+        const suppressDatePill = messageScrollState.pendingSuppressDatePill;
         messageScrollState.pendingScrollEvalKind = "none";
+        messageScrollState.pendingSuppressDatePill = false;
         if (!messageScrollState.programmaticScroll.active && evalKind === "user") {
             const nearBottom = isMessagesNearBottom(box);
             messageScrollState.isUserPinnedBottom = nearBottom;
@@ -669,8 +918,12 @@ function handleMessagesScroll() {
                 cancelScheduledAnimationFrame(messageScrollState.bottomPinRafId);
                 messageScrollState.bottomPinRafId = null;
             }
+            maybeLoadOlderMessagesOnScroll(box);
+            maybeLoadNewerMessagesOnScroll(box);
         }
-        updateFloatingDateIndicator({ show: true });
+        if (!suppressDatePill) {
+            updateFloatingDateIndicator({ show: true });
+        }
     });
 }
 
@@ -716,6 +969,10 @@ function initMessageScrollListeners() {
 
     if (newMsgBtn && typeof newMsgBtn.addEventListener === "function") {
         newMsgBtn.addEventListener("click", () => {
+            if (messagePaginationState.isDetachedHistoryWindow && typeof jumpToLatestMessages === "function") {
+                jumpToLatestMessages();
+                return;
+            }
             clearNewMessagesUnread();
             scrollMessagesToBottom({ smooth: true });
         });
@@ -1478,18 +1735,66 @@ function renderMessageReactions(messageEl, reactions, options = {}) {
     }
 }
 
+function setBoundedPendingEvent(mapName, key, value) {
+    if (typeof window === "undefined" || !key) return;
+    if (!window[mapName] || typeof window[mapName] !== "object") {
+        window[mapName] = {};
+    }
+    const store = window[mapName];
+    const strKey = String(key);
+    if (Object.prototype.hasOwnProperty.call(store, strKey)) {
+        delete store[strKey];
+    }
+    store[strKey] = value;
+    const keys = Object.keys(store);
+    while (keys.length > MAX_PENDING_EVENT_BUFFER) {
+        const oldestKey = keys.shift();
+        if (oldestKey !== undefined) {
+            delete store[oldestKey];
+        }
+    }
+}
+
+function updateBufferedPendingMessage(messageId, mutatorFn) {
+    const targetId = String(messageId);
+    const lists = [messagePaginationState.pendingLiveMessages, messagePaginationState.pendingRealtimeBuffer];
+    for (let l = 0; l < lists.length; l++) {
+        const arr = lists[l];
+        if (!Array.isArray(arr)) continue;
+        for (let i = 0; i < arr.length; i++) {
+            const item = arr[i];
+            if (!item) continue;
+            const itemId = item.id !== undefined ? item.id : item.messageId;
+            if (itemId !== undefined && itemId !== null && String(itemId) === targetId) {
+                mutatorFn(item);
+            }
+        }
+    }
+}
+
+function getSafeMessageSelectorId(messageId) {
+    if (messageId === null || messageId === undefined) return "";
+    return String(messageId).replace(/[^a-zA-Z0-9_-]/g, "");
+}
+
 function updateMessageReactions(messageId, reactions) {
     if (!messageId) return;
-    const safeId = String(messageId).replace(/[^a-zA-Z0-9_-]/g, "");
+    const safeId = getSafeMessageSelectorId(messageId);
     if (!safeId) return;
+    const nextReactions = Array.isArray(reactions) ? reactions : [];
+    updateBufferedPendingMessage(messageId, (item) => {
+        item.reactions = nextReactions;
+    });
     // Select all messages with this ID (handles potential duplicate optimistic UI nodes)
     const messageEls = document.querySelectorAll(`.msg[data-message-id="${safeId}"]`);
     if (messageEls.length === 0) {
-        console.warn("Message element not found for reactions:", messageId);
+        if (currentFriend) {
+            setBoundedPendingEvent("pendingMessageReactions", messageId, nextReactions);
+        }
         return;
     }
     messageEls.forEach((messageEl) => {
-        renderMessageReactions(messageEl, reactions, { preserveScroll: true });
+        renderMessageReactions(messageEl, nextReactions, { preserveScroll: true });
     });
 }
 
@@ -1534,16 +1839,9 @@ function createSearchResultMeta(message) {
     return timeLabel ? `${senderLabel} • ${timeLabel}` : senderLabel;
 }
 
-function jumpToMessageById(messageId) {
-    if (!messageId) return;
-    const safeId = String(messageId).replace(/[^a-zA-Z0-9_-]/g, "");
-    if (!safeId) return;
-    const target = document.querySelector(`.msg[data-message-id="${safeId}"]`);
-    if (!target) {
-        showToast("Message not available in this chat", "normal");
-        return;
-    }
-
+function scrollAndHighlightMessageElement(target) {
+    if (!target) return;
+    clearBottomPinIntentForTargetNavigation(target);
     const useSmooth = !prefersReducedMotion();
     const box = document.getElementById("messages");
     if (box) {
@@ -1557,6 +1855,29 @@ function jumpToMessageById(messageId) {
     ensureViewportScrollReset();
     window.setTimeout(() => ensureViewportScrollReset(), 100);
     window.setTimeout(() => ensureViewportScrollReset(), 350);
+}
+
+function jumpToMessageById(messageId) {
+    if (!messageId) {
+        clearTargetNavigationProtection();
+        return;
+    }
+    const safeId = getSafeMessageSelectorId(messageId);
+    if (!safeId) {
+        clearTargetNavigationProtection();
+        return;
+    }
+    const target = document.querySelector(`.msg[data-message-id="${safeId}"]`);
+    if (target) {
+        scrollAndHighlightMessageElement(target);
+        return;
+    }
+    if (typeof loadAndJumpToUnloadedMessage === "function" && getPaginationFetch()) {
+        loadAndJumpToUnloadedMessage(safeId);
+        return;
+    }
+    clearTargetNavigationProtection();
+    showToast("Message not available in this chat", "normal");
 }
 
 function renderConversationSearchResults(results, query) {
@@ -1598,6 +1919,8 @@ function renderConversationSearchResults(results, query) {
         itemButton.appendChild(content);
         itemButton.addEventListener("click", () => {
             const messageId = message.id;
+            // Synchronously clear bottom-pin intent before blur() triggers mobile IME dismissal/resize
+            clearBottomPinIntentForTargetNavigation(null);
             const searchInput = document.getElementById("chat-search-input");
             if (searchInput) {
                 try {
@@ -1749,6 +2072,9 @@ function startChat(friend, element) {
             document.webkitExitFullscreen();
         }
     }
+    resetMessagePaginationState();
+    messagePaginationState.friendUsername = currentFriend;
+
     const messagesBox = document.getElementById("messages");
     if (messagesBox) {
         messagesBox.innerHTML = "";
@@ -1762,8 +2088,11 @@ function startChat(friend, element) {
     setConversationSearchEnabled(true);
 
     beginMessageHistoryHydration(currentFriend, "initial");
+    if (getPaginationFetch()) {
+        loadInitialPaginatedHistory(currentFriend, messagePaginationState.conversationToken);
+    }
     connectWebSocket();
-    sendSocketPayload({ type: "join", room: currentFriend });
+    sendSocketPayload(buildJoinRoomPayload(currentFriend));
 
     //console.log("💥 [STEP 3] Received typing signal from:", data.sender);
 
@@ -1986,9 +2315,27 @@ function applyDeletedState(messageEl, deletedAt) {
 
 function updateDeletedMessage(messageId, deletedText, deletedAt) {
     if (!messageId) return;
+    const safeId = getSafeMessageSelectorId(messageId);
+    if (!safeId) return;
+    if (typeof window !== "undefined" && window.pendingMessageEdits) {
+        delete window.pendingMessageEdits[String(messageId)];
+    }
+    updateBufferedPendingMessage(messageId, (item) => {
+        item.is_deleted = true;
+        item.isDeleted = true;
+        item.deleted_at = deletedAt;
+        item.deletedAt = deletedAt;
+        item.content = deletedText || "This message was deleted";
+        item.text = deletedText || "This message was deleted";
+    });
 
-    const messageEl = document.querySelector(`.msg[data-message-id="${messageId}"]`);
-    if (!messageEl) return;
+    const messageEl = document.querySelector(`.msg[data-message-id="${safeId}"]`);
+    if (!messageEl) {
+        if (currentFriend) {
+            setBoundedPendingEvent("pendingMessageDeletes", messageId, { deletedText, deletedAt });
+        }
+        return;
+    }
 
     withPreservedReadingAnchor(() => {
         applyDeletedState(messageEl, deletedAt);
@@ -2237,13 +2584,27 @@ function applyMessageText(messageEl, text) {
 
 function updateMessageContent(messageId, text, editedAt) {
     if (!messageId) return;
+    const safeId = getSafeMessageSelectorId(messageId);
+    if (!safeId) return;
+    if (typeof window !== "undefined" && window.pendingMessageDeletes && window.pendingMessageDeletes[String(messageId)]) {
+        return;
+    }
+    updateBufferedPendingMessage(messageId, (item) => {
+        if (item.is_deleted || item.isDeleted) return;
+        item.content = text;
+        item.text = text;
+        item.edited_at = editedAt;
+        item.editedAt = editedAt;
+    });
 
-    const messageEl = document.querySelector(`.msg[data-message-id="${messageId}"]`);
+    const messageEl = document.querySelector(`.msg[data-message-id="${safeId}"]`);
     if (!messageEl) {
-        if (!window.pendingMessageEdits) {
-            window.pendingMessageEdits = {};
+        if (currentFriend) {
+            setBoundedPendingEvent("pendingMessageEdits", messageId, { text, editedAt });
         }
-        window.pendingMessageEdits[String(messageId)] = { text, editedAt };
+        return;
+    }
+    if (messageEl.dataset && messageEl.dataset.isDeleted === "true") {
         return;
     }
 
@@ -2401,6 +2762,15 @@ function applyMessageStatus(messageEl, status, readAt) {
     if (!messageEl) return;
 
     const nextStatus = normalizeMessageStatus(status, false);
+    const hasCurrentStatus = Boolean(messageEl.dataset && messageEl.dataset.status);
+    const currentStatus = hasCurrentStatus ? normalizeMessageStatus(messageEl.dataset.status, false) : null;
+    if (currentStatus && getMessageStatusRank(nextStatus) < getMessageStatusRank(currentStatus)) {
+        if (readAt && !messageEl.dataset.readAt && getMessageStatusRank(currentStatus) === 2) {
+            messageEl.dataset.readAt = readAt;
+        }
+        return;
+    }
+
     messageEl.dataset.status = nextStatus;
     if (readAt) {
         messageEl.dataset.readAt = readAt;
@@ -2416,16 +2786,34 @@ function applyMessageStatus(messageEl, status, readAt) {
 
 function updateMessageStatus(messageId, status, readAt) {
     if (!messageId) return;
-    const messageEl = document.querySelector(`.msg[data-message-id="${messageId}"]`);
+    const safeId = getSafeMessageSelectorId(messageId);
+    if (!safeId) return;
+    updateBufferedPendingMessage(messageId, (item) => {
+        const currentSt = normalizeMessageStatus(item.status, Boolean(item.is_read));
+        const incomingSt = normalizeMessageStatus(status, status === "read");
+        if (getMessageStatusRank(incomingSt) >= getMessageStatusRank(currentSt)) {
+            item.status = incomingSt;
+            if (incomingSt === "read") item.is_read = true;
+            if (readAt) item.read_at = readAt;
+        }
+    });
+    const messageEl = document.querySelector(`.msg[data-message-id="${safeId}"]`);
     if (messageEl) {
         applyMessageStatus(messageEl, status, readAt);
         return;
     }
 
-    if (!window.pendingMessageStatuses) {
-        window.pendingMessageStatuses = {};
+    if (currentFriend) {
+        const existingPending = window.pendingMessageStatuses && window.pendingMessageStatuses[String(messageId)];
+        if (existingPending) {
+            const prevSt = normalizeMessageStatus(existingPending.status, false);
+            const nextSt = normalizeMessageStatus(status, status === "read");
+            if (getMessageStatusRank(nextSt) < getMessageStatusRank(prevSt)) {
+                return;
+            }
+        }
+        setBoundedPendingEvent("pendingMessageStatuses", messageId, { status, readAt });
     }
-    window.pendingMessageStatuses[String(messageId)] = { status, readAt };
 }
 
 function updateMessagesRead(messageIds, readAt) {
@@ -3251,82 +3639,183 @@ function reconcileExistingMessageElement(existingEl, sender, text, status, readA
     }
 }
 
-function addMessage(sender, senderDisplayName, text, imageUrl, timestamp, messageId, status, readAt, editedAt, isDeleted = false, deletedAt = "", reactions = null, replyTo = null, videoUrl = null, fileUrl = null, fileName = null, fileSize = null, mediaType = null, voiceUrl = null) {
-    const box = document.getElementById("messages");
-    const isMe = sender === currentUser;
-    const deleted = Boolean(isDeleted || text === "This message was deleted");
-    const safeText = deleted ? "This message was deleted" : (text || "");
-
-    const existingEl = findExistingMessageElementById(box, messageId);
-    if (existingEl) {
-        reconcileExistingMessageElement(existingEl, sender, text, status, readAt, editedAt, isDeleted, deletedAt, reactions);
-        return;
-    }
-
-    const wasNearBottom = isMessagesNearBottom(box);
-
-    // 0. Parse timestamp and determine local-calendar date key
+function getLocalDateKeyFromTimestamp(timestamp) {
     const currentDate = (typeof parseUtcTimestamp === "function") ? parseUtcTimestamp(timestamp) : null;
     const currentTimeMs = currentDate ? currentDate.getTime() : null;
     const currentDateKey = currentDate
         ? `${currentDate.getFullYear()}-${String(currentDate.getMonth() + 1).padStart(2, "0")}-${String(currentDate.getDate()).padStart(2, "0")}`
         : "";
+    return { currentDate, currentTimeMs, currentDateKey };
+}
 
-    // 0b. Insert Date Separator if calendar date changed
-    if (box && currentDateKey && box.dataset.lastDateKey !== currentDateKey && typeof document !== "undefined" && document.body) {
-        const existingSeparator = (typeof box.querySelector === "function")
-            ? box.querySelector(`.chat-date-separator[data-date-key="${currentDateKey}"]`)
-            : null;
-        if (!existingSeparator) {
-            const separator = document.createElement("div");
-            separator.className = "chat-date-separator";
-            separator.dataset.dateKey = currentDateKey;
+function canGroupMessagePair(prevSender, prevDateKey, prevTimeMs, nextSender, nextDateKey, nextTimeMs) {
+    if (!prevSender || prevSender !== nextSender) return false;
+    if (!prevDateKey || prevDateKey !== nextDateKey) return false;
+    if (prevTimeMs === null || nextTimeMs === null) return false;
+    const delta = nextTimeMs - prevTimeMs;
+    return delta >= 0 && delta <= 5 * 60 * 1000;
+}
 
-            const pill = document.createElement("span");
-            const dateLabel = (typeof formatDateSeparator === "function")
-                ? formatDateSeparator(timestamp)
-                : currentDateKey;
-            pill.textContent = dateLabel; // Safe DOM text insertion via textContent
-            separator.appendChild(pill);
-
-            box.appendChild(separator);
-        }
-        box.dataset.lastDateKey = currentDateKey;
+function upgradePrecedingMessageForGrouping(prevMsg) {
+    if (!prevMsg || !prevMsg.classList) return;
+    if (prevMsg.classList.contains("group-standalone")) {
+        prevMsg.classList.remove("group-standalone");
+        prevMsg.classList.add("group-first");
+    } else if (prevMsg.classList.contains("group-last")) {
+        prevMsg.classList.remove("group-last");
+        prevMsg.classList.add("group-middle");
     }
+}
 
-    // 0c. Grouping determination against previous actual .msg element
-    let groupingState = "group-standalone";
-    if (box) {
-        const existingMsgs = (typeof box.querySelectorAll === "function")
-            ? box.querySelectorAll(".msg")
-            : (box.children || []).filter(c => c.classList && c.classList.contains("msg"));
-        const prevMsg = existingMsgs && existingMsgs.length > 0 ? existingMsgs[existingMsgs.length - 1] : null;
+function upgradeFollowingMessageForGrouping(nextMsg) {
+    if (!nextMsg || !nextMsg.classList) return;
+    if (nextMsg.classList.contains("group-standalone")) {
+        nextMsg.classList.remove("group-standalone");
+        nextMsg.classList.add("group-last");
+    } else if (nextMsg.classList.contains("group-first")) {
+        nextMsg.classList.remove("group-first");
+        nextMsg.classList.add("group-middle");
+    }
+}
 
-        if (prevMsg) {
-            const prevSender = prevMsg.dataset ? prevMsg.dataset.sender : null;
-            const prevDateKey = prevMsg.dataset ? prevMsg.dataset.dateKey : null;
-            const prevTimeMs = prevMsg.dataset && prevMsg.dataset.timeMs ? Number(prevMsg.dataset.timeMs) : null;
+function createDateSeparatorElement(dateKey, timestamp) {
+    const separator = document.createElement("div");
+    separator.className = "chat-date-separator";
+    separator.dataset.dateKey = dateKey;
 
-            const isSameSender = (prevSender === sender);
-            const isSameDate = (prevDateKey === currentDateKey);
-            // Require chronological order: currentTimeMs >= prevTimeMs. No Math.abs!
-            const isChronological = (currentTimeMs !== null && prevTimeMs !== null && currentTimeMs >= prevTimeMs);
-            const isWithin5Min = isChronological && ((currentTimeMs - prevTimeMs) <= 5 * 60 * 1000);
+    const pill = document.createElement("span");
+    const dateLabel = (typeof formatDateSeparator === "function")
+        ? formatDateSeparator(timestamp)
+        : dateKey;
+    pill.textContent = dateLabel;
+    separator.appendChild(pill);
+    return separator;
+}
 
-            if (isSameSender && isSameDate && isWithin5Min) {
-                if (prevMsg.classList && prevMsg.classList.contains("group-standalone")) {
-                    prevMsg.classList.remove("group-standalone");
-                    prevMsg.classList.add("group-first");
-                } else if (prevMsg.classList && prevMsg.classList.contains("group-last")) {
-                    prevMsg.classList.remove("group-last");
-                    prevMsg.classList.add("group-middle");
-                }
-                groupingState = "group-last";
-            } else {
-                groupingState = "group-standalone";
+function createBatchContainer() {
+    if (typeof document !== "undefined" && typeof document.createDocumentFragment === "function") {
+        const frag = document.createDocumentFragment();
+        return {
+            kind: "fragment",
+            node: frag,
+            appendChild(el) {
+                return frag.appendChild(el);
             }
+        };
+    }
+    return {
+        kind: "array",
+        children: [],
+        appendChild(el) {
+            if (el) this.children.push(el);
+            return el;
+        }
+    };
+}
+
+function insertBatchContainer(box, batchContainer, refNode) {
+    if (!box || !batchContainer) return;
+    if (batchContainer.kind === "fragment") {
+        if (refNode) {
+            box.insertBefore(batchContainer.node, refNode);
+        } else {
+            box.appendChild(batchContainer.node);
+        }
+        return;
+    }
+    for (let i = 0; i < batchContainer.children.length; i++) {
+        const child = batchContainer.children[i];
+        if (refNode) {
+            box.insertBefore(child, refNode);
+        } else {
+            box.appendChild(child);
         }
     }
+}
+
+function getMicrosecondSortTuple(timestamp, messageId) {
+    const { currentTimeMs } = getLocalDateKeyFromTimestamp(timestamp);
+    let micros = 0;
+    if (typeof timestamp === "string") {
+        const match = timestamp.match(/\.(\d+)/);
+        if (match && match[1]) {
+            micros = Number(match[1].slice(0, 6).padEnd(6, "0")) || 0;
+        }
+    }
+    const idNum = Number(messageId);
+    return {
+        timeMs: currentTimeMs !== null ? currentTimeMs : 0,
+        micros,
+        id: Number.isFinite(idNum) ? idNum : 0
+    };
+}
+
+function sortMessagesChronologically(messages) {
+    if (!Array.isArray(messages) || messages.length <= 1) {
+        return Array.isArray(messages) ? messages.slice() : [];
+    }
+    return messages.slice().sort((a, b) => {
+        const ta = getMicrosecondSortTuple(a.timestamp, a.id);
+        const tb = getMicrosecondSortTuple(b.timestamp, b.id);
+        if (ta.timeMs !== tb.timeMs) return ta.timeMs - tb.timeMs;
+        if (ta.micros !== tb.micros) return ta.micros - tb.micros;
+        return ta.id - tb.id;
+    });
+}
+
+function normalizeRestMessageArgs(msg) {
+    const text = msg.content !== undefined ? msg.content : msg.text;
+    const status = normalizeMessageStatus(msg.status, Boolean(msg.is_read));
+    return {
+        sender: msg.sender,
+        senderDisplayName: msg.sender_display_name,
+        text,
+        imageUrl: msg.image_url || null,
+        timestamp: msg.timestamp,
+        messageId: msg.id,
+        status,
+        readAt: msg.read_at || null,
+        editedAt: msg.edited_at || null,
+        isDeleted: Boolean(msg.is_deleted),
+        deletedAt: msg.deleted_at || "",
+        reactions: Array.isArray(msg.reactions) ? msg.reactions : null,
+        replyTo: msg.reply_to || null,
+        videoUrl: msg.video_url || null,
+        fileUrl: msg.file_url || null,
+        fileName: msg.file_name || null,
+        fileSize: msg.file_size !== undefined ? msg.file_size : null,
+        mediaType: msg.media_type || null,
+        voiceUrl: msg.voice_url || msg.audio_url || null
+    };
+}
+
+function buildMessageBubbleElement(args, groupingState = "group-standalone") {
+    const {
+        sender,
+        senderDisplayName,
+        text,
+        imageUrl,
+        timestamp,
+        messageId,
+        status,
+        readAt,
+        editedAt,
+        isDeleted = false,
+        deletedAt = "",
+        reactions = null,
+        replyTo = null,
+        videoUrl = null,
+        fileUrl = null,
+        fileName = null,
+        fileSize = null,
+        mediaType = null,
+        voiceUrl = null
+    } = args;
+
+    const isMe = sender === currentUser;
+    const deleted = Boolean(isDeleted || text === "This message was deleted");
+    const safeText = deleted ? "This message was deleted" : (text || "");
+    const { currentTimeMs, currentDateKey } = getLocalDateKeyFromTimestamp(timestamp);
 
     // Resolve media: voice, document, video, or image
     const rawMedia = voiceUrl || fileUrl || videoUrl || imageUrl || "";
@@ -3344,12 +3833,13 @@ function addMessage(sender, senderDisplayName, text, imageUrl, timestamp, messag
 
     const div = document.createElement("div");
     div.className = `msg ${isMe ? "me" : "friend"} ${groupingState}`;
-    div.dataset.messageId = messageId || "";
+    div.dataset.messageId = messageId !== undefined && messageId !== null ? String(messageId) : "";
     div.dataset.sender = sender || "";
     div.dataset.dateKey = currentDateKey;
     if (currentTimeMs !== null) {
         div.dataset.timeMs = String(currentTimeMs);
     }
+    div.dataset.micros = String(getMicrosecondSortTuple(timestamp, messageId).micros);
     div.dataset.text = safeText;
     div.dataset.imageUrl = safeImageUrl;
     div.dataset.videoUrl = safeVideoUrl;
@@ -3879,7 +4369,6 @@ function addMessage(sender, senderDisplayName, text, imageUrl, timestamp, messag
         selectMessage(div);
     });
 
-    box.appendChild(div);
     if (deleted) {
         applyDeletedState(div, deletedAt);
     }
@@ -3893,7 +4382,10 @@ function addMessage(sender, senderDisplayName, text, imageUrl, timestamp, messag
             }
         }
     }
-    if (window.pendingMessageEdits) {
+    if (deleted && window.pendingMessageEdits) {
+        delete window.pendingMessageEdits[String(messageId)];
+    }
+    if (!deleted && window.pendingMessageEdits) {
         const pendingEdit = window.pendingMessageEdits[String(messageId)];
         if (pendingEdit) {
             applyMessageText(div, pendingEdit.text);
@@ -3901,12 +4393,2265 @@ function addMessage(sender, senderDisplayName, text, imageUrl, timestamp, messag
             delete window.pendingMessageEdits[String(messageId)];
         }
     }
-    // Render reactions if present before applying scroll decision
-    if (reactions && Array.isArray(reactions) && reactions.length > 0) {
-        renderMessageReactions(div, reactions);
+    if (window.pendingMessageDeletes) {
+        const pendingDelete = window.pendingMessageDeletes[String(messageId)];
+        if (pendingDelete) {
+            if (window.pendingMessageEdits) {
+                delete window.pendingMessageEdits[String(messageId)];
+            }
+            applyDeletedState(div, pendingDelete.deletedAt);
+            delete window.pendingMessageDeletes[String(messageId)];
+        }
+    }
+    let resolvedReactions = reactions;
+    if (window.pendingMessageReactions && window.pendingMessageReactions[String(messageId)]) {
+        resolvedReactions = window.pendingMessageReactions[String(messageId)];
+        delete window.pendingMessageReactions[String(messageId)];
+    }
+    // Render reactions if present before attaching/applying scroll decision
+    if (resolvedReactions && Array.isArray(resolvedReactions) && resolvedReactions.length > 0) {
+        renderMessageReactions(div, resolvedReactions);
     }
 
+    return div;
+}
+
+function buildChronologicalMessageBatch(messages, box) {
+    const batchContainer = createBatchContainer();
+    const sorted = sortMessagesChronologically(messages);
+    const seenIds = new Set();
+    let batchLastDateKey = "";
+    let batchFirstDateKey = "";
+    let prevMsgEl = null;
+    let firstMsgEl = null;
+    let count = 0;
+
+    for (let i = 0; i < sorted.length; i++) {
+        const raw = sorted[i];
+        if (!raw) continue;
+        const msgIdStr = raw.id !== undefined && raw.id !== null ? String(raw.id).trim() : "";
+        if (msgIdStr) {
+            if (seenIds.has(msgIdStr)) continue;
+            if (box && findExistingMessageElementById(box, msgIdStr)) continue;
+            seenIds.add(msgIdStr);
+        }
+
+        const args = normalizeRestMessageArgs(raw);
+        const { currentTimeMs, currentDateKey } = getLocalDateKeyFromTimestamp(args.timestamp);
+
+        if (currentDateKey && currentDateKey !== batchLastDateKey) {
+            const sep = createDateSeparatorElement(currentDateKey, args.timestamp);
+            batchContainer.appendChild(sep);
+            if (!batchFirstDateKey) {
+                batchFirstDateKey = currentDateKey;
+            }
+            batchLastDateKey = currentDateKey;
+        }
+
+        let groupingState = "group-standalone";
+        if (prevMsgEl) {
+            const prevSender = prevMsgEl.dataset ? prevMsgEl.dataset.sender : "";
+            const prevDateKey = prevMsgEl.dataset ? prevMsgEl.dataset.dateKey : "";
+            const prevTimeMs = prevMsgEl.dataset && prevMsgEl.dataset.timeMs ? Number(prevMsgEl.dataset.timeMs) : null;
+            if (canGroupMessagePair(prevSender, prevDateKey, prevTimeMs, args.sender, currentDateKey, currentTimeMs)) {
+                upgradePrecedingMessageForGrouping(prevMsgEl);
+                groupingState = "group-last";
+            }
+        }
+
+        const msgEl = buildMessageBubbleElement(args, groupingState);
+        batchContainer.appendChild(msgEl);
+        if (!firstMsgEl) firstMsgEl = msgEl;
+        prevMsgEl = msgEl;
+        count += 1;
+    }
+
+    return {
+        container: batchContainer,
+        firstMsg: firstMsgEl,
+        lastMsg: prevMsgEl,
+        firstDateKey: batchFirstDateKey,
+        lastDateKey: batchLastDateKey,
+        count
+    };
+}
+
+function getAuthRequestHeaders() {
+    const authToken = (typeof token !== "undefined" && token)
+        ? token
+        : (typeof AppState !== "undefined" && AppState.token ? AppState.token : "");
+    const headers = {};
+    if (authToken) {
+        headers["Authorization"] = `Bearer ${authToken}`;
+    }
+    return headers;
+}
+
+function getOrCreateHistoryTopBar(box) {
+    if (!box) return null;
+    let topBar = (typeof box.querySelector === "function")
+        ? box.querySelector(".chat-history-top-bar")
+        : null;
+    if (!topBar && typeof document !== "undefined") {
+        topBar = document.createElement("div");
+        topBar.id = "chat-history-top-bar";
+        topBar.className = "chat-history-top-bar";
+        topBar.hidden = true;
+        topBar.setAttribute("aria-live", "polite");
+        const firstChild = box.children && box.children.length > 0 ? box.children[0] : null;
+        if (firstChild) {
+            box.insertBefore(topBar, firstChild);
+        } else {
+            box.appendChild(topBar);
+        }
+    }
+    return topBar;
+}
+
+function showOlderHistoryLoader() {
+    const box = typeof document !== "undefined" ? document.getElementById("messages") : null;
+    const topBar = getOrCreateHistoryTopBar(box);
+    if (!topBar) return;
+    topBar.innerHTML = "";
+    const spinner = document.createElement("span");
+    spinner.className = "chat-history-spinner";
+    spinner.setAttribute("aria-hidden", "true");
+    const label = document.createElement("span");
+    label.className = "chat-history-status-text";
+    label.textContent = "Loading older messages...";
+    topBar.appendChild(spinner);
+    topBar.appendChild(label);
+    topBar.hidden = false;
+}
+
+function showOlderHistoryRetry() {
+    const box = typeof document !== "undefined" ? document.getElementById("messages") : null;
+    const topBar = getOrCreateHistoryTopBar(box);
+    if (!topBar) return;
+    topBar.innerHTML = "";
+    const label = document.createElement("span");
+    label.className = "chat-history-status-text";
+    label.textContent = "Couldn't load older messages.";
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "chat-history-retry-btn";
+    retryBtn.textContent = "Retry";
+    retryBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        messagePaginationState.olderError = false;
+        loadOlderMessages();
+    });
+    topBar.appendChild(label);
+    topBar.appendChild(retryBtn);
+    topBar.hidden = false;
+}
+
+function showOlderHistoryManualTrigger() {
+    const box = typeof document !== "undefined" ? document.getElementById("messages") : null;
+    const topBar = getOrCreateHistoryTopBar(box);
+    if (!topBar) return;
+    topBar.innerHTML = "";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chat-history-retry-btn";
+    btn.textContent = "Load older messages";
+    btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        loadOlderMessages();
+    });
+    topBar.appendChild(btn);
+    topBar.hidden = false;
+}
+
+function hideOlderHistoryLoader() {
+    const box = typeof document !== "undefined" ? document.getElementById("messages") : null;
     if (!box) return;
+    const topBar = (typeof box.querySelector === "function")
+        ? box.querySelector(".chat-history-top-bar")
+        : null;
+    if (!topBar) return;
+    topBar.innerHTML = "";
+    topBar.hidden = true;
+}
+
+function clearInitialHistoryPlaceholder() {
+    const box = typeof document !== "undefined" ? document.getElementById("messages") : null;
+    if (!box) return;
+    const existing = (typeof box.querySelector === "function")
+        ? box.querySelector(".chat-history-initial-state")
+        : null;
+    if (existing) existing.remove();
+}
+
+function showInitialHistoryLoadingState(expectedConvToken) {
+    if (
+        expectedConvToken !== messagePaginationState.conversationToken ||
+        !messagePaginationState.initialPending
+    ) {
+        return;
+    }
+    const box = typeof document !== "undefined" ? document.getElementById("messages") : null;
+    if (!box) return;
+    if (getMessagesCollection(box).length > 0) return;
+    clearInitialHistoryPlaceholder();
+    const wrap = document.createElement("div");
+    wrap.id = "chat-history-initial-loader";
+    wrap.className = "chat-history-initial-state";
+    wrap.setAttribute("role", "status");
+    const spinner = document.createElement("span");
+    spinner.className = "chat-history-spinner";
+    spinner.setAttribute("aria-hidden", "true");
+    const label = document.createElement("span");
+    label.textContent = "Loading messages...";
+    wrap.appendChild(spinner);
+    wrap.appendChild(label);
+    box.appendChild(wrap);
+}
+
+function showInitialHistoryRetryState(friendUsername, expectedConvToken) {
+    if (expectedConvToken !== messagePaginationState.conversationToken) return;
+    const box = typeof document !== "undefined" ? document.getElementById("messages") : null;
+    if (!box) return;
+    clearInitialHistoryPlaceholder();
+    const wrap = document.createElement("div");
+    wrap.id = "chat-history-initial-error";
+    wrap.className = "chat-history-initial-state";
+    const label = document.createElement("span");
+    label.textContent = "Couldn't load conversation history.";
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "chat-history-retry-btn";
+    retryBtn.textContent = "Retry";
+    retryBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        loadInitialPaginatedHistory(friendUsername, messagePaginationState.conversationToken);
+    });
+    wrap.appendChild(label);
+    wrap.appendChild(retryBtn);
+    box.appendChild(wrap);
+}
+
+function compareSortTuples(a, b) {
+    if (!a && !b) return 0;
+    if (!a) return -1;
+    if (!b) return 1;
+    if (a.timeMs !== b.timeMs) return a.timeMs - b.timeMs;
+    if (a.micros !== b.micros) return a.micros - b.micros;
+    return a.id - b.id;
+}
+
+function getElementSortTuple(msgEl) {
+    if (!msgEl || !msgEl.dataset) return null;
+    const idNum = Number(msgEl.dataset.messageId);
+    const timeMs = msgEl.dataset.timeMs ? Number(msgEl.dataset.timeMs) : 0;
+    const micros = msgEl.dataset.micros ? Number(msgEl.dataset.micros) : 0;
+    return {
+        timeMs: Number.isFinite(timeMs) ? timeMs : 0,
+        micros: Number.isFinite(micros) ? micros : 0,
+        id: Number.isFinite(idNum) ? idNum : 0
+    };
+}
+
+function getBoundaryDomTuples(box) {
+    const msgs = getMessagesCollection(box);
+    if (!msgs || msgs.length === 0) {
+        return { oldest: null, newest: null };
+    }
+    return {
+        oldest: getElementSortTuple(msgs[0]),
+        newest: getElementSortTuple(msgs[msgs.length - 1])
+    };
+}
+
+function observeMessageMetadata(messageId, timestamp, options = {}) {
+    const numId = Number(messageId);
+    if (Number.isFinite(numId) && numId > 0) {
+        if (messagePaginationState.maxObservedId === null || numId > messagePaginationState.maxObservedId) {
+            messagePaginationState.maxObservedId = numId;
+        }
+    }
+    if (options && options.updateLiveTail) {
+        const tuple = getMicrosecondSortTuple(timestamp, messageId);
+        if (!messagePaginationState.liveTailBoundary || compareSortTuples(tuple, messagePaginationState.liveTailBoundary) > 0) {
+            messagePaginationState.liveTailBoundary = tuple;
+        }
+    }
+}
+
+function observeMessagesList(messages, options = {}) {
+    if (!Array.isArray(messages)) return;
+    for (let i = 0; i < messages.length; i++) {
+        const item = messages[i];
+        if (!item) continue;
+        observeMessageMetadata(item.id !== undefined ? item.id : item.messageId, item.timestamp, options);
+    }
+}
+
+function recomputeMessageGroupingClass(msgEl, prevMsg, nextMsg) {
+    if (!msgEl || !msgEl.classList || !msgEl.dataset) return;
+    const s = msgEl.dataset.sender || "";
+    const d = msgEl.dataset.dateKey || "";
+    const t = msgEl.dataset.timeMs ? Number(msgEl.dataset.timeMs) : null;
+
+    const groupWithPrev = Boolean(
+        prevMsg &&
+        prevMsg.dataset &&
+        canGroupMessagePair(
+            prevMsg.dataset.sender || "",
+            prevMsg.dataset.dateKey || "",
+            prevMsg.dataset.timeMs ? Number(prevMsg.dataset.timeMs) : null,
+            s,
+            d,
+            t
+        )
+    );
+    const groupWithNext = Boolean(
+        nextMsg &&
+        nextMsg.dataset &&
+        canGroupMessagePair(
+            s,
+            d,
+            t,
+            nextMsg.dataset.sender || "",
+            nextMsg.dataset.dateKey || "",
+            nextMsg.dataset.timeMs ? Number(nextMsg.dataset.timeMs) : null
+        )
+    );
+
+    msgEl.classList.remove("group-standalone", "group-first", "group-middle", "group-last");
+    if (groupWithPrev && groupWithNext) {
+        msgEl.classList.add("group-middle");
+    } else if (groupWithPrev) {
+        msgEl.classList.add("group-last");
+    } else if (groupWithNext) {
+        msgEl.classList.add("group-first");
+    } else {
+        msgEl.classList.add("group-standalone");
+    }
+}
+
+function createBottomHistoryBar(box) {
+    if (!box) return null;
+    let bottomBar = (typeof box.querySelector === "function")
+        ? box.querySelector(".chat-history-bottom-bar")
+        : null;
+    if (!bottomBar && typeof document !== "undefined") {
+        bottomBar = document.createElement("div");
+        bottomBar.id = "chat-history-bottom-bar";
+        bottomBar.className = "chat-history-bottom-bar";
+        bottomBar.hidden = true;
+        bottomBar.setAttribute("aria-live", "polite");
+        box.appendChild(bottomBar);
+    }
+    return bottomBar;
+}
+
+function showNewerHistoryLoader() {
+    const box = typeof document !== "undefined" ? document.getElementById("messages") : null;
+    const bottomBar = createBottomHistoryBar(box);
+    if (!bottomBar) return;
+    bottomBar.innerHTML = "";
+    const spinner = document.createElement("span");
+    spinner.className = "chat-history-spinner";
+    spinner.setAttribute("aria-hidden", "true");
+    const label = document.createElement("span");
+    label.className = "chat-history-status-text";
+    label.textContent = "Loading newer messages...";
+    bottomBar.appendChild(spinner);
+    bottomBar.appendChild(label);
+    bottomBar.hidden = false;
+}
+
+function showNewerHistoryRetry() {
+    const box = typeof document !== "undefined" ? document.getElementById("messages") : null;
+    const bottomBar = createBottomHistoryBar(box);
+    if (!bottomBar) return;
+    bottomBar.innerHTML = "";
+    const label = document.createElement("span");
+    label.className = "chat-history-status-text";
+    label.textContent = "Couldn't load newer messages.";
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "chat-history-retry-btn";
+    retryBtn.textContent = "Retry";
+    retryBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        messagePaginationState.newerError = false;
+        loadNewerMessages();
+    });
+    bottomBar.appendChild(label);
+    bottomBar.appendChild(retryBtn);
+    bottomBar.hidden = false;
+}
+
+function showNewerHistoryManualTrigger() {
+    const box = typeof document !== "undefined" ? document.getElementById("messages") : null;
+    const bottomBar = createBottomHistoryBar(box);
+    if (!bottomBar) return;
+    bottomBar.innerHTML = "";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chat-history-retry-btn";
+    btn.textContent = "Load newer messages";
+    btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        loadNewerMessages();
+    });
+    bottomBar.appendChild(btn);
+    bottomBar.hidden = false;
+}
+
+function hideNewerHistoryLoader() {
+    const box = typeof document !== "undefined" ? document.getElementById("messages") : null;
+    if (!box) return;
+    const bottomBar = (typeof box.querySelector === "function")
+        ? box.querySelector(".chat-history-bottom-bar")
+        : null;
+    if (!bottomBar) return;
+    bottomBar.innerHTML = "";
+    bottomBar.hidden = true;
+}
+
+function getOrCreateDetachedHistoryBar() {
+    if (typeof document === "undefined") return null;
+    let bar = document.getElementById("chat-history-detached-bar");
+    if (!bar) {
+        const stage = document.getElementById("messages-stage") || (document.getElementById("messages") ? document.getElementById("messages").parentNode : null);
+        if (!stage) return null;
+        bar = document.createElement("div");
+        bar.id = "chat-history-detached-bar";
+        bar.className = "chat-history-detached-bar";
+        bar.hidden = true;
+        bar.setAttribute("aria-live", "polite");
+        stage.appendChild(bar);
+    }
+    return bar;
+}
+
+function hideDetachedHistoryBar() {
+    if (typeof document === "undefined") return;
+    const bar = document.getElementById("chat-history-detached-bar");
+    if (!bar) return;
+    bar.innerHTML = "";
+    bar.hidden = true;
+}
+
+function updateDetachedHistoryBar() {
+    const bar = getOrCreateDetachedHistoryBar();
+    if (!bar) return;
+
+    const showGapError = Boolean(messagePaginationState.catchupHasKnownGap && currentFriend);
+    const showDetached = Boolean(messagePaginationState.isDetachedHistoryWindow && currentFriend);
+
+    if (!showGapError && !showDetached) {
+        bar.innerHTML = "";
+        bar.hidden = true;
+        return;
+    }
+
+    bar.innerHTML = "";
+    const statusSpan = document.createElement("span");
+    statusSpan.className = "chat-history-status-text";
+
+    if (showGapError) {
+        statusSpan.textContent = showDetached
+            ? "Older messages • Sync incomplete"
+            : "Some missed messages couldn't be synced.";
+        bar.appendChild(statusSpan);
+
+        const retryBtn = document.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.className = "chat-history-retry-btn";
+        retryBtn.textContent = "Retry sync";
+        retryBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            retryCatchupRecovery();
+        });
+        bar.appendChild(retryBtn);
+    }
+
+    if (showDetached) {
+        if (!showGapError) {
+            const pendingCount = Array.isArray(messagePaginationState.pendingLiveMessages)
+                ? messagePaginationState.pendingLiveMessages.length
+                : 0;
+            const liveCount = Math.max(pendingCount, messageScrollState.unreadNewCount || 0);
+            if (messagePaginationState.pendingLiveOverflow) {
+                statusSpan.textContent = `Viewing older messages • ${pendingCount}+ new`;
+            } else {
+                statusSpan.textContent = liveCount > 0
+                    ? `Viewing older messages • ${liveCount} new`
+                    : "Viewing older messages";
+            }
+            bar.appendChild(statusSpan);
+        }
+
+        const jumpBtn = document.createElement("button");
+        jumpBtn.type = "button";
+        jumpBtn.className = "chat-history-jump-btn";
+        jumpBtn.textContent = "Jump to latest";
+        jumpBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            jumpToLatestMessages();
+        });
+        bar.appendChild(jumpBtn);
+    }
+
+    bar.hidden = false;
+}
+
+function renderInitialMessagesBatch(messages) {
+    const box = typeof document !== "undefined" ? document.getElementById("messages") : null;
+    if (!box) return;
+    clearInitialHistoryPlaceholder();
+    if (!Array.isArray(messages) || messages.length === 0) {
+        delete box.dataset.lastDateKey;
+        return;
+    }
+
+    const batch = buildChronologicalMessageBatch(messages, box);
+    if (batch.count > 0) {
+        const bottomBar = (typeof box.querySelector === "function")
+            ? box.querySelector(".chat-history-bottom-bar")
+            : null;
+        insertBatchContainer(box, batch.container, bottomBar || null);
+        if (batch.lastDateKey) {
+            box.dataset.lastDateKey = batch.lastDateKey;
+        }
+    }
+}
+
+function appendNewerMessagesBatch(messages) {
+    const box = typeof document !== "undefined" ? document.getElementById("messages") : null;
+    if (!box) return 0;
+
+    hideNewerHistoryLoader();
+
+    const existingMsgs = getMessagesCollection(box);
+    const lastExistingMsg = existingMsgs && existingMsgs.length > 0 ? existingMsgs[existingMsgs.length - 1] : null;
+    const lastExistingDateKey = box.dataset ? (box.dataset.lastDateKey || "") : "";
+
+    const batch = buildChronologicalMessageBatch(messages, box);
+    if (batch.count > 0) {
+        // Reconcile date separator boundary across append seam
+        if (lastExistingDateKey && batch.firstDateKey === lastExistingDateKey) {
+            let firstSep = null;
+            const containerChildren = batch.container.kind === "fragment"
+                ? batch.container.node.children
+                : batch.container.children;
+            if (containerChildren && containerChildren.length > 0) {
+                const candidate = containerChildren[0];
+                if (candidate && candidate.classList && candidate.classList.contains("chat-date-separator") &&
+                    candidate.dataset && candidate.dataset.dateKey === lastExistingDateKey) {
+                    firstSep = candidate;
+                }
+            }
+            if (firstSep && typeof firstSep.remove === "function") {
+                firstSep.remove();
+            } else if (firstSep && batch.container.kind === "array") {
+                batch.container.children.shift();
+            } else if (firstSep && batch.container.kind === "fragment" && typeof batch.container.node.removeChild === "function") {
+                batch.container.node.removeChild(firstSep);
+            }
+        }
+
+        // Reconcile sender grouping across append seam
+        if (lastExistingMsg && batch.firstMsg) {
+            const prevSender = lastExistingMsg.dataset ? lastExistingMsg.dataset.sender : "";
+            const prevDateKey = lastExistingMsg.dataset ? lastExistingMsg.dataset.dateKey : "";
+            const prevTimeMs = lastExistingMsg.dataset && lastExistingMsg.dataset.timeMs ? Number(lastExistingMsg.dataset.timeMs) : null;
+            const nextSender = batch.firstMsg.dataset ? batch.firstMsg.dataset.sender : "";
+            const nextDateKey = batch.firstMsg.dataset ? batch.firstMsg.dataset.dateKey : "";
+            const nextTimeMs = batch.firstMsg.dataset && batch.firstMsg.dataset.timeMs ? Number(batch.firstMsg.dataset.timeMs) : null;
+
+            if (canGroupMessagePair(prevSender, prevDateKey, prevTimeMs, nextSender, nextDateKey, nextTimeMs)) {
+                upgradePrecedingMessageForGrouping(lastExistingMsg);
+                upgradeFollowingMessageForGrouping(batch.firstMsg);
+            }
+        }
+
+        const bottomBar = (typeof box.querySelector === "function")
+            ? box.querySelector(".chat-history-bottom-bar")
+            : null;
+        insertBatchContainer(box, batch.container, bottomBar || null);
+        if (batch.lastDateKey) {
+            box.dataset.lastDateKey = batch.lastDateKey;
+        }
+    }
+
+    return batch.count;
+}
+
+function insertMessageElementChronologically(box, args) {
+    if (!box || !args) return null;
+    const { currentTimeMs, currentDateKey } = getLocalDateKeyFromTimestamp(args.timestamp);
+    const incomingTuple = getMicrosecondSortTuple(args.timestamp, args.messageId);
+    const existingMsgs = getMessagesCollection(box);
+
+    let insertIdx = existingMsgs.length;
+    for (let i = 0; i < existingMsgs.length; i++) {
+        if (compareSortTuples(getElementSortTuple(existingMsgs[i]), incomingTuple) > 0) {
+            insertIdx = i;
+            break;
+        }
+    }
+
+    if (insertIdx === existingMsgs.length) {
+        return null; // Caller should use normal tail append
+    }
+
+    const prevMsg = insertIdx > 0 ? existingMsgs[insertIdx - 1] : null;
+    const nextMsg = existingMsgs[insertIdx];
+
+    const div = buildMessageBubbleElement(args, "group-standalone");
+
+    withPreservedReadingAnchor(() => {
+        let refNode = nextMsg;
+        const boxChildren = box.children || [];
+        const nextIdx = boxChildren.indexOf(nextMsg);
+        if (nextIdx > 0) {
+            const prevSibling = boxChildren[nextIdx - 1];
+            if (
+                prevSibling &&
+                prevSibling.classList &&
+                prevSibling.classList.contains("chat-date-separator") &&
+                prevSibling.dataset &&
+                prevSibling.dataset.dateKey !== currentDateKey
+            ) {
+                refNode = prevSibling;
+            }
+        }
+
+        if (currentDateKey && typeof document !== "undefined" && document.body) {
+            const existingSep = (typeof box.querySelector === "function")
+                ? box.querySelector(`.chat-date-separator[data-date-key="${currentDateKey}"]`)
+                : null;
+            if (!existingSep) {
+                box.insertBefore(createDateSeparatorElement(currentDateKey, args.timestamp), refNode);
+            }
+        }
+
+        box.insertBefore(div, refNode);
+        recomputeMessageGroupingClass(prevMsg, insertIdx > 1 ? existingMsgs[insertIdx - 2] : null, div);
+        recomputeMessageGroupingClass(div, prevMsg, nextMsg);
+        recomputeMessageGroupingClass(nextMsg, div, insertIdx + 1 < existingMsgs.length ? existingMsgs[insertIdx + 1] : null);
+    });
+
+    return div;
+}
+
+function prependOlderMessagesBatch(messages) {
+    const box = typeof document !== "undefined" ? document.getElementById("messages") : null;
+    if (!box) return 0;
+
+    // 1. Identify currently visible anchor before DOM mutation
+    const existingMsgs = getMessagesCollection(box);
+    const firstExistingMsg = existingMsgs && existingMsgs.length > 0 ? existingMsgs[0] : null;
+    const allSeps = (typeof box.querySelectorAll === "function")
+        ? box.querySelectorAll(".chat-date-separator")
+        : [];
+    const firstExistingSep = allSeps && allSeps.length > 0 ? allSeps[0] : null;
+
+    const anchorEl = findTopVisibleMessage(box, 0) || firstExistingMsg;
+    const anchorId = anchorEl && anchorEl.dataset ? anchorEl.dataset.messageId : null;
+    const prevScrollTop = typeof box.scrollTop === "number" ? box.scrollTop : 0;
+    const prevScrollHeight = typeof box.scrollHeight === "number" ? box.scrollHeight : 0;
+    const anchorOffsetBefore = anchorEl ? (getElementOffsetInMessages(anchorEl, box) - prevScrollTop) : 0;
+
+    // Collapse top loader before measuring final anchor position
+    hideOlderHistoryLoader();
+
+    const batch = buildChronologicalMessageBatch(messages, box);
+    if (batch.count > 0) {
+        // Reconcile date separator boundary: avoid duplicate separator for the same day
+        if (
+            firstExistingSep &&
+            batch.lastDateKey &&
+            firstExistingSep.dataset &&
+            firstExistingSep.dataset.dateKey === batch.lastDateKey
+        ) {
+            firstExistingSep.remove();
+        }
+
+        // Reconcile sender grouping across the prepend boundary
+        if (batch.lastMsg && firstExistingMsg) {
+            const prevSender = batch.lastMsg.dataset ? batch.lastMsg.dataset.sender : "";
+            const prevDateKey = batch.lastMsg.dataset ? batch.lastMsg.dataset.dateKey : "";
+            const prevTimeMs = batch.lastMsg.dataset && batch.lastMsg.dataset.timeMs ? Number(batch.lastMsg.dataset.timeMs) : null;
+            const nextSender = firstExistingMsg.dataset ? firstExistingMsg.dataset.sender : "";
+            const nextDateKey = firstExistingMsg.dataset ? firstExistingMsg.dataset.dateKey : "";
+            const nextTimeMs = firstExistingMsg.dataset && firstExistingMsg.dataset.timeMs ? Number(firstExistingMsg.dataset.timeMs) : null;
+
+            if (canGroupMessagePair(prevSender, prevDateKey, prevTimeMs, nextSender, nextDateKey, nextTimeMs)) {
+                upgradePrecedingMessageForGrouping(batch.lastMsg);
+                upgradeFollowingMessageForGrouping(firstExistingMsg);
+            }
+        }
+
+        // Insert directly after #chat-history-top-bar (or as first child)
+        let refNode = null;
+        if (box.children && box.children.length > 0) {
+            for (let i = 0; i < box.children.length; i++) {
+                const child = box.children[i];
+                if (!child.classList || !child.classList.contains("chat-history-top-bar")) {
+                    refNode = child;
+                    break;
+                }
+            }
+        }
+        insertBatchContainer(box, batch.container, refNode);
+        if (!box.dataset.lastDateKey && batch.lastDateKey) {
+            box.dataset.lastDateKey = batch.lastDateKey;
+        }
+    }
+
+    // 4-6. Re-find anchor, measure new position, and compensate scrollTop
+    const resolvedAnchor = (anchorId ? findExistingMessageElementById(box, anchorId) : null) || anchorEl;
+    const isAnchorAttached = Boolean(
+        resolvedAnchor &&
+        (typeof box.contains === "function" ? box.contains(resolvedAnchor) : resolvedAnchor.parentNode === box)
+    );
+    let targetScrollTop;
+    if (isAnchorAttached) {
+        const currentScrollTop = typeof box.scrollTop === "number" ? box.scrollTop : 0;
+        const anchorOffsetAfter = getElementOffsetInMessages(resolvedAnchor, box) - currentScrollTop;
+        const delta = anchorOffsetAfter - anchorOffsetBefore;
+        targetScrollTop = Math.max(0, currentScrollTop + delta);
+    } else {
+        const newScrollHeight = typeof box.scrollHeight === "number" ? box.scrollHeight : prevScrollHeight;
+        targetScrollTop = Math.max(0, prevScrollTop + (newScrollHeight - prevScrollHeight));
+    }
+
+    if (Math.abs(targetScrollTop - prevScrollTop) >= 1 || (typeof box.scrollTop === "number" && box.scrollTop !== targetScrollTop)) {
+        beginProgrammaticScroll("restore-scroll", { targetScrollTop, suppressDatePill: true });
+        box.scrollTop = targetScrollTop;
+    }
+
+    return batch.count;
+}
+
+function isAuthenticatedPaginationSession() {
+    const hasToken = Boolean(
+        (typeof token !== "undefined" && token) ||
+        (typeof AppState !== "undefined" && AppState.token)
+    );
+    if (!hasToken) return false;
+    const activeUser = typeof currentUser !== "undefined"
+        ? currentUser
+        : (typeof AppState !== "undefined" ? AppState.currentUser : null);
+    if (!activeUser) return false;
+    if (typeof isSessionValid === "function" && typeof getSessionGeneration === "function") {
+        return isSessionValid(getSessionGeneration(), activeUser);
+    }
+    return true;
+}
+
+function syncLiveSynchronizationFlag() {
+    messagePaginationState.isLiveSynchronized = Boolean(
+        messagePaginationState.initialSuccess &&
+        messagePaginationState.initialCoordComplete &&
+        messagePaginationState.wsRoomJoined &&
+        !messagePaginationState.wsDisconnected &&
+        !messagePaginationState.isCatchupRunning &&
+        !messagePaginationState.catchupHasKnownGap &&
+        !messagePaginationState.pendingLiveOverflow
+    );
+    return messagePaginationState.isLiveSynchronized;
+}
+
+function buildJoinRoomPayload(room) {
+    if (getPaginationFetch()) {
+        messagePaginationState.joinAttemptSeq += 1;
+        const convToken = messagePaginationState.conversationToken;
+        const joinId = `join-${convToken}-${messagePaginationState.joinAttemptSeq}`;
+        messagePaginationState.pendingJoinId = joinId;
+        messagePaginationState.pendingJoinConvToken = convToken;
+        return { type: "join", room, include_history: false, join_id: joinId };
+    }
+    return { type: "join", room };
+}
+
+function handleWebSocketConnectedForRoom(room) {
+    if (!room || messagePaginationState.friendUsername !== room) return;
+    messagePaginationState.wsRoomJoined = false;
+    syncLiveSynchronizationFlag();
+}
+
+function handleWebSocketDisconnected() {
+    if (!messagePaginationState.friendUsername) return;
+    messagePaginationState.wsDisconnected = true;
+    messagePaginationState.wsRoomJoined = false;
+    messagePaginationState.pendingJoinId = null;
+    messagePaginationState.pendingJoinConvToken = null;
+    if (
+        messagePaginationState.initialSuccess ||
+        messagePaginationState.initialCoordComplete ||
+        messagePaginationState.isCatchupRunning
+    ) {
+        messagePaginationState.catchupHasKnownGap = true;
+        updateDetachedHistoryBar();
+    }
+    syncLiveSynchronizationFlag();
+}
+
+function handleRoomJoinedAck(data) {
+    if (!data || data.type !== "room_joined") return;
+    if (!isAuthenticatedPaginationSession()) return;
+    const ackRoom = typeof data.room === "string" ? data.room.trim() : "";
+    if (!currentFriend || !ackRoom || ackRoom !== currentFriend || messagePaginationState.friendUsername !== currentFriend) {
+        return;
+    }
+    if (
+        messagePaginationState.pendingJoinConvToken !== null &&
+        messagePaginationState.pendingJoinConvToken !== messagePaginationState.conversationToken
+    ) {
+        return;
+    }
+    const ackJoinId = typeof data.join_id === "string" ? data.join_id.trim() : "";
+    if (!messagePaginationState.pendingJoinId || !ackJoinId || ackJoinId !== messagePaginationState.pendingJoinId) {
+        return;
+    }
+
+    messagePaginationState.pendingJoinId = null;
+    messagePaginationState.pendingJoinConvToken = null;
+    messagePaginationState.wsRoomJoined = true;
+    messagePaginationState.wsDisconnected = false;
+    syncLiveSynchronizationFlag();
+
+    const convToken = messagePaginationState.conversationToken;
+    if (!messagePaginationState.initialCoordComplete) {
+        if (messagePaginationState.initialSuccess) {
+            completeInitialCoordination(convToken);
+        }
+        return;
+    }
+
+    runCatchupRecovery({ convToken, isInitialCoordination: false });
+}
+
+function appendBoundedRealtimeBuffer(args) {
+    if (!args) return;
+    const targetId = args.messageId !== undefined && args.messageId !== null ? String(args.messageId) : "";
+    if (targetId) {
+        for (let i = 0; i < messagePaginationState.pendingRealtimeBuffer.length; i++) {
+            const existing = messagePaginationState.pendingRealtimeBuffer[i];
+            if (existing && String(existing.messageId) === targetId) {
+                messagePaginationState.pendingRealtimeBuffer[i] = Object.assign({}, existing, args);
+                return;
+            }
+        }
+    }
+    if (messagePaginationState.pendingRealtimeBuffer.length >= MAX_PENDING_EVENT_BUFFER) {
+        messagePaginationState.pendingRealtimeBuffer.shift();
+    }
+    messagePaginationState.pendingRealtimeBuffer.push(args);
+}
+
+function queueDetachedLiveMessage(rawOrArgs) {
+    if (!rawOrArgs) return;
+    const idVal = rawOrArgs.id !== undefined ? rawOrArgs.id : rawOrArgs.messageId;
+    const idStr = idVal !== undefined && idVal !== null ? String(idVal).trim() : "";
+    const normalized = rawOrArgs.id !== undefined
+        ? rawOrArgs
+        : {
+            id: rawOrArgs.messageId,
+            sender: rawOrArgs.sender,
+            sender_display_name: rawOrArgs.senderDisplayName,
+            content: rawOrArgs.text,
+            image_url: rawOrArgs.imageUrl,
+            timestamp: rawOrArgs.timestamp,
+            status: rawOrArgs.status,
+            read_at: rawOrArgs.readAt,
+            edited_at: rawOrArgs.editedAt,
+            is_deleted: rawOrArgs.isDeleted,
+            deleted_at: rawOrArgs.deletedAt,
+            reactions: rawOrArgs.reactions,
+            reply_to: rawOrArgs.replyTo,
+            video_url: rawOrArgs.videoUrl,
+            file_url: rawOrArgs.fileUrl,
+            file_name: rawOrArgs.fileName,
+            file_size: rawOrArgs.fileSize,
+            media_type: rawOrArgs.mediaType,
+            voice_url: rawOrArgs.voiceUrl
+        };
+
+    let insertedNew = true;
+    if (idStr) {
+        for (let i = 0; i < messagePaginationState.pendingLiveMessages.length; i++) {
+            const existing = messagePaginationState.pendingLiveMessages[i];
+            if (existing && String(existing.id) === idStr) {
+                messagePaginationState.pendingLiveMessages[i] = Object.assign({}, existing, normalized);
+                insertedNew = false;
+                break;
+            }
+        }
+    }
+    if (insertedNew) {
+        if (messagePaginationState.pendingLiveMessages.length >= MAX_PENDING_EVENT_BUFFER) {
+            messagePaginationState.pendingLiveMessages.shift();
+            messagePaginationState.pendingLiveOverflow = true;
+            messagePaginationState.pendingLiveOverflowCount += 1;
+        }
+        messagePaginationState.pendingLiveMessages.push(normalized);
+    }
+
+    observeMessageMetadata(normalized.id, normalized.timestamp, { updateLiveTail: true });
+    if (insertedNew && normalized.sender !== currentUser) {
+        messageScrollState.unreadNewCount += 1;
+        updateNewMessagesIndicator();
+    }
+    syncLiveSynchronizationFlag();
+    updateDetachedHistoryBar();
+}
+
+function reconcilePendingLiveMessagesWithDom(box) {
+    if (!box || !Array.isArray(messagePaginationState.pendingLiveMessages) || messagePaginationState.pendingLiveMessages.length === 0) {
+        return;
+    }
+    const remaining = [];
+    for (let i = 0; i < messagePaginationState.pendingLiveMessages.length; i++) {
+        const msg = messagePaginationState.pendingLiveMessages[i];
+        if (!msg) continue;
+        if (findExistingMessageElementById(box, msg.id)) {
+            continue;
+        }
+        remaining.push(msg);
+    }
+    messagePaginationState.pendingLiveMessages = remaining;
+}
+
+function upsertMessageInContiguousTimeline(rawOrArgs, options = {}) {
+    const args = rawOrArgs && rawOrArgs.messageId !== undefined
+        ? rawOrArgs
+        : normalizeRestMessageArgs(rawOrArgs);
+    const box = typeof document !== "undefined" ? document.getElementById("messages") : null;
+    if (!box || !args) return;
+
+    observeMessageMetadata(args.messageId, args.timestamp, { updateLiveTail: Boolean(options.updateLiveTail) });
+
+    const existingEl = findExistingMessageElementById(box, args.messageId);
+    if (existingEl) {
+        reconcileExistingMessageElement(
+            existingEl,
+            args.sender,
+            args.text,
+            args.status,
+            args.readAt,
+            args.editedAt,
+            args.isDeleted,
+            args.deletedAt,
+            args.reactions
+        );
+        return;
+    }
+
+    const { oldest, newest } = getBoundaryDomTuples(box);
+    const incomingTuple = getMicrosecondSortTuple(args.timestamp, args.messageId);
+    if (oldest && compareSortTuples(incomingTuple, oldest) < 0 && messagePaginationState.hasMore) {
+        return; // Older than current loaded slice while earlier pages remain persisted on server
+    }
+    if (newest && compareSortTuples(incomingTuple, newest) <= 0) {
+        const inserted = insertMessageElementChronologically(box, args);
+        if (inserted) {
+            return;
+        }
+    }
+
+    const wasNearBottom = isMessagesNearBottom(box);
+    const isMe = args.sender === currentUser;
+    const { currentTimeMs, currentDateKey } = getLocalDateKeyFromTimestamp(args.timestamp);
+
+    if (currentDateKey && box.dataset.lastDateKey !== currentDateKey && typeof document !== "undefined" && document.body) {
+        const existingSep = (typeof box.querySelector === "function")
+            ? box.querySelector(`.chat-date-separator[data-date-key="${currentDateKey}"]`)
+            : null;
+        if (!existingSep) {
+            const bottomBar = (typeof box.querySelector === "function")
+                ? box.querySelector(".chat-history-bottom-bar")
+                : null;
+            if (bottomBar) {
+                box.insertBefore(createDateSeparatorElement(currentDateKey, args.timestamp), bottomBar);
+            } else {
+                box.appendChild(createDateSeparatorElement(currentDateKey, args.timestamp));
+            }
+        }
+        box.dataset.lastDateKey = currentDateKey;
+    }
+
+    let groupingState = "group-standalone";
+    const existingMsgs = getMessagesCollection(box);
+    const prevMsg = existingMsgs && existingMsgs.length > 0 ? existingMsgs[existingMsgs.length - 1] : null;
+    if (prevMsg) {
+        const prevSender = prevMsg.dataset ? prevMsg.dataset.sender : null;
+        const prevDateKey = prevMsg.dataset ? prevMsg.dataset.dateKey : null;
+        const prevTimeMs = prevMsg.dataset && prevMsg.dataset.timeMs ? Number(prevMsg.dataset.timeMs) : null;
+        if (canGroupMessagePair(prevSender, prevDateKey, prevTimeMs, args.sender, currentDateKey, currentTimeMs)) {
+            upgradePrecedingMessageForGrouping(prevMsg);
+            groupingState = "group-last";
+        }
+    }
+
+    const div = buildMessageBubbleElement(args, groupingState);
+    const bottomBar = (typeof box.querySelector === "function")
+        ? box.querySelector(".chat-history-bottom-bar")
+        : null;
+    if (bottomBar) {
+        box.insertBefore(div, bottomBar);
+    } else {
+        box.appendChild(div);
+    }
+
+    if (options.suppressUnread) {
+        if (messageScrollState.isUserPinnedBottom || wasNearBottom) {
+            messageScrollState.isUserPinnedBottom = true;
+            scheduleBottomPin();
+        }
+        return;
+    }
+
+    if (messageScrollState.isUserPinnedBottom || wasNearBottom) {
+        messageScrollState.isUserPinnedBottom = true;
+        scheduleBottomPin();
+    } else if (!isMe) {
+        messageScrollState.unreadNewCount += 1;
+        updateNewMessagesIndicator();
+    }
+}
+
+function reconcileCatchupPageMessages(pageMessages) {
+    if (!Array.isArray(pageMessages) || pageMessages.length === 0) return;
+    const sorted = sortMessagesChronologically(pageMessages);
+    observeMessagesList(sorted, { updateLiveTail: true });
+
+    if (messagePaginationState.isDetachedHistoryWindow) {
+        for (let i = 0; i < sorted.length; i++) {
+            queueDetachedLiveMessage(sorted[i]);
+        }
+        return;
+    }
+
+    const suppressUnread = messageScrollState.hydrationMode === "initial";
+    for (let i = 0; i < sorted.length; i++) {
+        upsertMessageInContiguousTimeline(sorted[i], {
+            updateLiveTail: true,
+            suppressUnread
+        });
+    }
+}
+
+function executeDeferredNavigationIfReady() {
+    if (!messagePaginationState.initialCoordComplete || !messagePaginationState.deferredNavigation) {
+        return;
+    }
+    const deferred = messagePaginationState.deferredNavigation;
+    messagePaginationState.deferredNavigation = null;
+    messagePaginationState.isNavigatingToTarget = false;
+    if (
+        deferred.convToken === messagePaginationState.conversationToken &&
+        deferred.friendUsername === currentFriend &&
+        currentFriend
+    ) {
+        jumpToMessageById(deferred.messageId);
+    }
+}
+
+let activeCatchupPromise = null;
+
+async function runCatchupRecovery(options = {}) {
+    const fetchFn = getPaginationFetch();
+    if (!fetchFn || !currentFriend) return;
+
+    const convToken = typeof options.convToken === "number"
+        ? options.convToken
+        : messagePaginationState.conversationToken;
+    const isInitialCoordination = Boolean(options.isInitialCoordination);
+
+    if (convToken !== messagePaginationState.conversationToken || messagePaginationState.friendUsername !== currentFriend) {
+        return;
+    }
+
+    if (messagePaginationState.isCatchupRunning && activeCatchupPromise) {
+        messagePaginationState.catchupPendingRerun = true;
+        return activeCatchupPromise;
+    }
+
+    if (typeof messagePaginationState.catchupSinceId !== "number") {
+        const disconnectedNow = messagePaginationState.wsDisconnected || !messagePaginationState.wsRoomJoined;
+        messagePaginationState.catchupHasKnownGap = Boolean(disconnectedNow);
+        if (isInitialCoordination) {
+            messagePaginationState.initialCoordComplete = true;
+            flushBufferedRealtimeMessages();
+        }
+        syncLiveSynchronizationFlag();
+        updateDetachedHistoryBar();
+        executeDeferredNavigationIfReady();
+        return;
+    }
+
+    const friendUsername = currentFriend;
+    const capturedSessionGen = typeof getSessionGeneration === "function" ? getSessionGeneration() : 0;
+    const capturedUser = typeof currentUser !== "undefined" ? currentUser : null;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+
+    messagePaginationState.isCatchupRunning = true;
+    messagePaginationState.catchupPendingRerun = false;
+    messagePaginationState.catchupController = controller;
+    syncLiveSynchronizationFlag();
+
+    const runLoop = (async () => {
+        try {
+            while (true) {
+                const sinceId = messagePaginationState.catchupSinceId;
+                if (typeof sinceId !== "number") {
+                    break;
+                }
+
+                const url = `/chat/history/${encodeURIComponent(friendUsername)}/paginated?since_id=${encodeURIComponent(String(sinceId))}&limit=${HISTORY_PAGE_SIZE}`;
+                const fetchOpts = { headers: getAuthRequestHeaders() };
+                if (controller) fetchOpts.signal = controller.signal;
+                const response = await fetchFn(url, fetchOpts);
+
+                const sessionStillValid = (typeof isSessionValid === "function" && capturedUser)
+                    ? isSessionValid(capturedSessionGen, capturedUser)
+                    : Boolean(typeof token === "undefined" || token);
+                if (
+                    !sessionStillValid ||
+                    convToken !== messagePaginationState.conversationToken ||
+                    currentFriend !== friendUsername
+                ) {
+                    return;
+                }
+
+                if (!response || !response.ok) {
+                    throw new Error(`HTTP ${response ? response.status : "error"}`);
+                }
+
+                const data = await response.json();
+                if (
+                    convToken !== messagePaginationState.conversationToken ||
+                    currentFriend !== friendUsername
+                ) {
+                    return;
+                }
+
+                const pageMessages = Array.isArray(data && data.messages) ? data.messages : [];
+                const hasNewer = Boolean(data && data.has_newer);
+                const nextSinceId = (data && typeof data.next_since_id === "number")
+                    ? data.next_since_id
+                    : null;
+
+                if (pageMessages.length === 0) {
+                    break;
+                }
+
+                const reconcileFn = (typeof window !== "undefined" && typeof window.reconcileCatchupPageMessages === "function")
+                    ? window.reconcileCatchupPageMessages
+                    : reconcileCatchupPageMessages;
+                reconcileFn(pageMessages);
+
+                if (
+                    nextSinceId !== null &&
+                    (messagePaginationState.catchupSinceId === null || nextSinceId > messagePaginationState.catchupSinceId)
+                ) {
+                    messagePaginationState.catchupSinceId = nextSinceId;
+                }
+
+                if (!hasNewer) {
+                    break;
+                }
+            }
+
+            if (convToken !== messagePaginationState.conversationToken || currentFriend !== friendUsername) {
+                return;
+            }
+
+            const disconnectedNow = messagePaginationState.wsDisconnected || !messagePaginationState.wsRoomJoined;
+            messagePaginationState.isCatchupRunning = false;
+            messagePaginationState.catchupController = null;
+            if (!disconnectedNow) {
+                messagePaginationState.catchupHasKnownGap = false;
+            } else {
+                messagePaginationState.catchupHasKnownGap = true;
+            }
+            activeCatchupPromise = null;
+
+            if (messagePaginationState.catchupPendingRerun && !disconnectedNow) {
+                messagePaginationState.catchupPendingRerun = false;
+                return runCatchupRecovery({ convToken, isInitialCoordination });
+            }
+            if (disconnectedNow) {
+                messagePaginationState.catchupPendingRerun = false;
+            }
+
+            if (isInitialCoordination) {
+                messagePaginationState.initialCoordComplete = true;
+            }
+
+            flushBufferedRealtimeMessages();
+            syncLiveSynchronizationFlag();
+
+            if (messagePaginationState.isDetachedHistoryWindow) {
+                const box = typeof document !== "undefined" ? document.getElementById("messages") : null;
+                reconcilePendingLiveMessagesWithDom(box);
+                maybeExitDetachedHistoryToLiveTail();
+            } else {
+                const box = typeof document !== "undefined" ? document.getElementById("messages") : null;
+                if (box && messagePaginationState.hasMore && box.scrollHeight <= box.clientHeight) {
+                    showOlderHistoryManualTrigger();
+                }
+            }
+            updateDetachedHistoryBar();
+            executeDeferredNavigationIfReady();
+        } catch (err) {
+            if (messagePaginationState.catchupController === controller) {
+                messagePaginationState.catchupController = null;
+            }
+            if (activeCatchupPromise && convToken === messagePaginationState.conversationToken) {
+                activeCatchupPromise = null;
+            }
+            if (err && err.name === "AbortError") {
+                if (convToken === messagePaginationState.conversationToken) {
+                    messagePaginationState.isCatchupRunning = false;
+                    syncLiveSynchronizationFlag();
+                }
+                return;
+            }
+            if (convToken !== messagePaginationState.conversationToken || currentFriend !== friendUsername) {
+                return;
+            }
+            messagePaginationState.isCatchupRunning = false;
+            messagePaginationState.catchupPendingRerun = false;
+            messagePaginationState.catchupHasKnownGap = true;
+            syncLiveSynchronizationFlag();
+            updateDetachedHistoryBar();
+        }
+    })();
+
+    activeCatchupPromise = runLoop;
+    return runLoop;
+}
+
+function retryCatchupRecovery() {
+    if (!currentFriend) return;
+    messagePaginationState.catchupHasKnownGap = false;
+    updateDetachedHistoryBar();
+    return runCatchupRecovery({
+        convToken: messagePaginationState.conversationToken,
+        isInitialCoordination: !messagePaginationState.initialCoordComplete
+    });
+}
+
+function completeInitialCoordination(expectedConvToken) {
+    if (
+        expectedConvToken !== messagePaginationState.conversationToken ||
+        !messagePaginationState.initialSuccess ||
+        !messagePaginationState.wsRoomJoined ||
+        messagePaginationState.initialCoordComplete
+    ) {
+        return;
+    }
+    runCatchupRecovery({
+        convToken: expectedConvToken,
+        isInitialCoordination: true
+    });
+}
+
+function shouldIgnoreLegacyReplayFrame(messageId) {
+    if (!messagePaginationState.initialSuccess) return false;
+    if (messagePaginationState.snapshotSinceId === null || messagePaginationState.snapshotSinceId === undefined) {
+        return false;
+    }
+    const box = typeof document !== "undefined" ? document.getElementById("messages") : null;
+    if (box && findExistingMessageElementById(box, messageId)) {
+        return false; // Already in DOM -> let addMessage reconcile status/edits/deletes/reactions
+    }
+    const numericId = Number(messageId);
+    if (Number.isFinite(numericId) && numericId <= messagePaginationState.snapshotSinceId) {
+        return true;
+    }
+    return false;
+}
+
+function flushBufferedRealtimeMessages() {
+    const buffered = messagePaginationState.pendingRealtimeBuffer.slice();
+    messagePaginationState.pendingRealtimeBuffer = [];
+    for (let i = 0; i < buffered.length; i++) {
+        const args = buffered[i];
+        if (!args) continue;
+        if (shouldIgnoreLegacyReplayFrame(args.messageId)) {
+            continue;
+        }
+        addMessage(
+            args.sender,
+            args.senderDisplayName,
+            args.text,
+            args.imageUrl,
+            args.timestamp,
+            args.messageId,
+            args.status,
+            args.readAt,
+            args.editedAt,
+            args.isDeleted,
+            args.deletedAt,
+            args.reactions,
+            args.replyTo,
+            args.videoUrl,
+            args.fileUrl,
+            args.fileName,
+            args.fileSize,
+            args.mediaType,
+            args.voiceUrl
+        );
+    }
+}
+
+function getPaginationFetch() {
+    if (typeof window !== "undefined" && typeof window.fetch === "function") {
+        return window.fetch.bind(window);
+    }
+    return null;
+}
+
+async function loadInitialPaginatedHistory(friendUsername, expectedConvToken) {
+    const fetchFn = getPaginationFetch();
+    if (!friendUsername || !fetchFn) return;
+    const convToken = typeof expectedConvToken === "number"
+        ? expectedConvToken
+        : messagePaginationState.conversationToken;
+    if (convToken !== messagePaginationState.conversationToken || currentFriend !== friendUsername) {
+        return;
+    }
+
+    if (messagePaginationState.initialController) {
+        try {
+            messagePaginationState.initialController.abort();
+        } catch (_) {}
+    }
+    if (messagePaginationState.initialLoaderTimer) {
+        clearTimeout(messagePaginationState.initialLoaderTimer);
+        messagePaginationState.initialLoaderTimer = null;
+    }
+
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    messagePaginationState.initialController = controller;
+    messagePaginationState.friendUsername = friendUsername;
+    messagePaginationState.initialPending = true;
+    messagePaginationState.initialSuccess = false;
+    messagePaginationState.initialError = false;
+
+    const capturedSessionGen = typeof getSessionGeneration === "function" ? getSessionGeneration() : 0;
+    const capturedUser = typeof currentUser !== "undefined" ? currentUser : null;
+
+    if (typeof setTimeout === "function") {
+        messagePaginationState.initialLoaderTimer = setTimeout(() => {
+            messagePaginationState.initialLoaderTimer = null;
+            showInitialHistoryLoadingState(convToken);
+        }, INITIAL_HISTORY_LOADER_DELAY_MS);
+    }
+
+    try {
+        const url = `/chat/history/${encodeURIComponent(friendUsername)}/paginated?limit=${HISTORY_PAGE_SIZE}`;
+        const fetchOpts = { headers: getAuthRequestHeaders() };
+        if (controller) fetchOpts.signal = controller.signal;
+        const response = await fetchFn(url, fetchOpts);
+
+        if (messagePaginationState.initialLoaderTimer) {
+            clearTimeout(messagePaginationState.initialLoaderTimer);
+            messagePaginationState.initialLoaderTimer = null;
+        }
+
+        const sessionStillValid = (typeof isSessionValid === "function" && capturedUser)
+            ? isSessionValid(capturedSessionGen, capturedUser)
+            : Boolean(typeof token === "undefined" || token);
+        if (
+            !sessionStillValid ||
+            convToken !== messagePaginationState.conversationToken ||
+            currentFriend !== friendUsername
+        ) {
+            return;
+        }
+
+        if (!response || !response.ok) {
+            throw new Error(`HTTP ${response ? response.status : "error"}`);
+        }
+
+        const data = await response.json();
+        if (
+            convToken !== messagePaginationState.conversationToken ||
+            currentFriend !== friendUsername
+        ) {
+            return;
+        }
+
+        const initialMessages = Array.isArray(data && data.messages) ? data.messages : [];
+        const snapId = (data && typeof data.snapshot_since_id === "number")
+            ? data.snapshot_since_id
+            : null;
+
+        messagePaginationState.initialController = null;
+        messagePaginationState.initialPending = false;
+        messagePaginationState.initialSuccess = true;
+        messagePaginationState.initialError = false;
+        messagePaginationState.hasMore = Boolean(data && data.has_more);
+        messagePaginationState.nextCursor = data && data.next_cursor ? data.next_cursor : null;
+        messagePaginationState.hasNewer = false;
+        messagePaginationState.newerCursor = null;
+        messagePaginationState.isDetachedHistoryWindow = false;
+        messagePaginationState.snapshotSinceId = snapId;
+        messagePaginationState.catchupSinceId = snapId;
+        if (snapId !== null) {
+            observeMessageMetadata(snapId, null, { updateLiveTail: false });
+        }
+        observeMessagesList(initialMessages, { updateLiveTail: true });
+
+        renderInitialMessagesBatch(initialMessages);
+
+        const box = typeof document !== "undefined" ? document.getElementById("messages") : null;
+        if (box && messagePaginationState.hasMore && box.scrollHeight <= box.clientHeight) {
+            showOlderHistoryManualTrigger();
+        }
+        if (messageScrollState.hydrationMode === "initial") {
+            touchHistoryHydrationQuietTimer();
+            if (messageScrollState.isUserPinnedBottom) {
+                scheduleBottomPin();
+            }
+        }
+
+        if (messagePaginationState.wsRoomJoined) {
+            completeInitialCoordination(convToken);
+        }
+    } catch (err) {
+        if (messagePaginationState.initialLoaderTimer) {
+            clearTimeout(messagePaginationState.initialLoaderTimer);
+            messagePaginationState.initialLoaderTimer = null;
+        }
+        if (err && err.name === "AbortError") {
+            return;
+        }
+        if (
+            convToken !== messagePaginationState.conversationToken ||
+            currentFriend !== friendUsername
+        ) {
+            return;
+        }
+        messagePaginationState.initialController = null;
+        messagePaginationState.initialPending = false;
+        messagePaginationState.initialError = true;
+        showInitialHistoryRetryState(friendUsername, convToken);
+    }
+}
+
+async function loadOlderMessages() {
+    const fetchFn = getPaginationFetch();
+    if (!fetchFn) return;
+    if (
+        !currentFriend ||
+        !messagePaginationState.initialSuccess ||
+        messagePaginationState.initialPending ||
+        !messagePaginationState.hasMore ||
+        !messagePaginationState.nextCursor ||
+        messagePaginationState.isLoadingOlder
+    ) {
+        return;
+    }
+
+    const friendUsername = currentFriend;
+    const convToken = messagePaginationState.conversationToken;
+    const winToken = messagePaginationState.windowToken;
+    const cursorToFetch = messagePaginationState.nextCursor;
+    const capturedSessionGen = typeof getSessionGeneration === "function" ? getSessionGeneration() : 0;
+    const capturedUser = typeof currentUser !== "undefined" ? currentUser : null;
+
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    messagePaginationState.olderController = controller;
+    messagePaginationState.isLoadingOlder = true;
+    messagePaginationState.olderError = false;
+    messagePaginationState.olderActiveCursor = cursorToFetch;
+    showOlderHistoryLoader();
+
+    try {
+        const url = `/chat/history/${encodeURIComponent(friendUsername)}/paginated?before=${encodeURIComponent(cursorToFetch)}&limit=${HISTORY_PAGE_SIZE}`;
+        const fetchOpts = { headers: getAuthRequestHeaders() };
+        if (controller) fetchOpts.signal = controller.signal;
+        const response = await fetchFn(url, fetchOpts);
+
+        const sessionStillValid = (typeof isSessionValid === "function" && capturedUser)
+            ? isSessionValid(capturedSessionGen, capturedUser)
+            : Boolean(typeof token === "undefined" || token);
+        if (
+            !sessionStillValid ||
+            convToken !== messagePaginationState.conversationToken ||
+            winToken !== messagePaginationState.windowToken ||
+            currentFriend !== friendUsername
+        ) {
+            return;
+        }
+
+        if (!response || !response.ok) {
+            throw new Error(`HTTP ${response ? response.status : "error"}`);
+        }
+
+        const data = await response.json();
+        if (
+            convToken !== messagePaginationState.conversationToken ||
+            winToken !== messagePaginationState.windowToken ||
+            currentFriend !== friendUsername
+        ) {
+            return;
+        }
+
+        const olderMessages = Array.isArray(data && data.messages) ? data.messages : [];
+        const nextHasMore = Boolean(data && data.has_more);
+        const nextCursor = data && data.next_cursor ? data.next_cursor : null;
+
+        messagePaginationState.olderController = null;
+        messagePaginationState.isLoadingOlder = false;
+        messagePaginationState.olderActiveCursor = null;
+        messagePaginationState.olderError = false;
+        messagePaginationState.hasMore = nextHasMore;
+        messagePaginationState.nextCursor = nextHasMore ? nextCursor : null;
+
+        observeMessagesList(olderMessages, { updateLiveTail: false });
+        prependOlderMessagesBatch(olderMessages);
+
+        const box = typeof document !== "undefined" ? document.getElementById("messages") : null;
+        if (box && messagePaginationState.hasMore && box.scrollHeight <= box.clientHeight) {
+            showOlderHistoryManualTrigger();
+        }
+        return data;
+    } catch (err) {
+        if (err && err.name === "AbortError") {
+            return;
+        }
+        if (
+            convToken !== messagePaginationState.conversationToken ||
+            winToken !== messagePaginationState.windowToken ||
+            currentFriend !== friendUsername
+        ) {
+            return;
+        }
+        messagePaginationState.olderController = null;
+        messagePaginationState.isLoadingOlder = false;
+        messagePaginationState.olderActiveCursor = null;
+        messagePaginationState.olderError = true;
+        showOlderHistoryRetry();
+    }
+}
+
+async function loadNewerMessages() {
+    const fetchFn = getPaginationFetch();
+    if (!fetchFn) return;
+    if (
+        !currentFriend ||
+        !messagePaginationState.isDetachedHistoryWindow ||
+        !messagePaginationState.hasNewer ||
+        !messagePaginationState.newerCursor ||
+        messagePaginationState.isLoadingNewer
+    ) {
+        return;
+    }
+
+    const friendUsername = currentFriend;
+    const convToken = messagePaginationState.conversationToken;
+    const winToken = messagePaginationState.windowToken;
+    const cursorToFetch = messagePaginationState.newerCursor;
+    const capturedSessionGen = typeof getSessionGeneration === "function" ? getSessionGeneration() : 0;
+    const capturedUser = typeof currentUser !== "undefined" ? currentUser : null;
+
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    messagePaginationState.newerController = controller;
+    messagePaginationState.isLoadingNewer = true;
+    messagePaginationState.newerError = false;
+    messagePaginationState.newerActiveCursor = cursorToFetch;
+    showNewerHistoryLoader();
+
+    try {
+        const url = `/chat/history/${encodeURIComponent(friendUsername)}/paginated?after=${encodeURIComponent(cursorToFetch)}&limit=${HISTORY_PAGE_SIZE}`;
+        const fetchOpts = { headers: getAuthRequestHeaders() };
+        if (controller) fetchOpts.signal = controller.signal;
+        const response = await fetchFn(url, fetchOpts);
+
+        const sessionStillValid = (typeof isSessionValid === "function" && capturedUser)
+            ? isSessionValid(capturedSessionGen, capturedUser)
+            : Boolean(typeof token === "undefined" || token);
+        if (
+            !sessionStillValid ||
+            convToken !== messagePaginationState.conversationToken ||
+            winToken !== messagePaginationState.windowToken ||
+            currentFriend !== friendUsername
+        ) {
+            return;
+        }
+
+        if (!response || !response.ok) {
+            throw new Error(`HTTP ${response ? response.status : "error"}`);
+        }
+
+        const data = await response.json();
+        if (
+            convToken !== messagePaginationState.conversationToken ||
+            winToken !== messagePaginationState.windowToken ||
+            currentFriend !== friendUsername
+        ) {
+            return;
+        }
+
+        const newerMessages = Array.isArray(data && data.messages) ? data.messages : [];
+        const nextHasNewer = Boolean(data && data.has_newer);
+        const nextNewerCursor = data && data.newer_cursor ? data.newer_cursor : null;
+
+        messagePaginationState.newerController = null;
+        messagePaginationState.isLoadingNewer = false;
+        messagePaginationState.newerActiveCursor = null;
+        messagePaginationState.newerError = false;
+        messagePaginationState.hasNewer = nextHasNewer;
+        messagePaginationState.newerCursor = nextHasNewer ? nextNewerCursor : null;
+
+        observeMessagesList(newerMessages, { updateLiveTail: false });
+        appendNewerMessagesBatch(newerMessages);
+
+        const box = typeof document !== "undefined" ? document.getElementById("messages") : null;
+        const { newest } = getBoundaryDomTuples(box);
+        if (newest) {
+            messagePaginationState.detachedNewestBoundary = newest;
+        }
+        reconcilePendingLiveMessagesWithDom(box);
+
+        const transitioned = maybeExitDetachedHistoryToLiveTail();
+        if (!transitioned && box && messagePaginationState.hasNewer && box.scrollHeight <= box.clientHeight) {
+            showNewerHistoryManualTrigger();
+        }
+        return data;
+    } catch (err) {
+        if (err && err.name === "AbortError") {
+            return;
+        }
+        if (
+            convToken !== messagePaginationState.conversationToken ||
+            winToken !== messagePaginationState.windowToken ||
+            currentFriend !== friendUsername
+        ) {
+            return;
+        }
+        messagePaginationState.newerController = null;
+        messagePaginationState.isLoadingNewer = false;
+        messagePaginationState.newerActiveCursor = null;
+        messagePaginationState.newerError = true;
+        showNewerHistoryRetry();
+    }
+}
+
+function maybeExitDetachedHistoryToLiveTail() {
+    if (!messagePaginationState.isDetachedHistoryWindow) return false;
+
+    const box = typeof document !== "undefined" ? document.getElementById("messages") : null;
+    reconcilePendingLiveMessagesWithDom(box);
+    const { newest } = getBoundaryDomTuples(box);
+    if (newest) {
+        messagePaginationState.detachedNewestBoundary = newest;
+    }
+
+    // Condition 1: Newer pagination has reached its end (has_newer is false)
+    if (messagePaginationState.hasNewer) return false;
+    // Condition 2: Reconnect/catch-up recovery has completed without a known gap
+    if (
+        messagePaginationState.catchupHasKnownGap ||
+        messagePaginationState.isCatchupRunning ||
+        messagePaginationState.wsDisconnected ||
+        messagePaginationState.pendingLiveOverflow
+    ) {
+        updateDetachedHistoryBar();
+        return false;
+    }
+    // Condition 3: All pending live messages have been reconciled
+    if (
+        Array.isArray(messagePaginationState.pendingLiveMessages) &&
+        messagePaginationState.pendingLiveMessages.length > 0
+    ) {
+        updateDetachedHistoryBar();
+        return false;
+    }
+    // Condition 5: No unresolved request or queued event could introduce missing messages
+    if (
+        messagePaginationState.isLoadingNewer ||
+        messagePaginationState.isNavigatingToTarget ||
+        (Array.isArray(messagePaginationState.pendingRealtimeBuffer) && messagePaginationState.pendingRealtimeBuffer.length > 0)
+    ) {
+        return false;
+    }
+    // Condition 4: Detached newest boundary is at least as recent as latest known liveTailBoundary
+    if (
+        messagePaginationState.liveTailBoundary &&
+        (!messagePaginationState.detachedNewestBoundary ||
+            compareSortTuples(messagePaginationState.detachedNewestBoundary, messagePaginationState.liveTailBoundary) < 0)
+    ) {
+        updateDetachedHistoryBar();
+        return false;
+    }
+
+    messagePaginationState.isDetachedHistoryWindow = false;
+    hideNewerHistoryLoader();
+    hideDetachedHistoryBar();
+    clearNewMessagesUnread();
+    return true;
+}
+
+function maybeLoadOlderMessagesOnScroll(box) {
+    if (!box || !currentFriend) return;
+    if (
+        !messagePaginationState.initialSuccess ||
+        messagePaginationState.initialPending ||
+        !messagePaginationState.hasMore ||
+        messagePaginationState.isLoadingOlder ||
+        messagePaginationState.olderError
+    ) {
+        return;
+    }
+    if (messageScrollState.hydrationMode === "initial") return;
+    const scrollHeight = typeof box.scrollHeight === "number" ? box.scrollHeight : 0;
+    const clientHeight = typeof box.clientHeight === "number" ? box.clientHeight : 0;
+    if (scrollHeight <= clientHeight) return;
+    const scrollTop = typeof box.scrollTop === "number" ? box.scrollTop : 0;
+    if (scrollTop <= HISTORY_TOP_SCROLL_THRESHOLD) {
+        loadOlderMessages();
+    }
+}
+
+function maybeLoadNewerMessagesOnScroll(box) {
+    if (!box || !currentFriend) return;
+    if (
+        !messagePaginationState.isDetachedHistoryWindow ||
+        !messagePaginationState.hasNewer ||
+        !messagePaginationState.newerCursor ||
+        messagePaginationState.isLoadingNewer ||
+        messagePaginationState.newerError
+    ) {
+        return;
+    }
+    if (messageScrollState.hydrationMode === "initial") return;
+    const scrollHeight = typeof box.scrollHeight === "number" ? box.scrollHeight : 0;
+    const clientHeight = typeof box.clientHeight === "number" ? box.clientHeight : 0;
+    if (scrollHeight <= clientHeight) return;
+    const scrollTop = typeof box.scrollTop === "number" ? box.scrollTop : 0;
+    if ((scrollHeight - scrollTop - clientHeight) <= HISTORY_BOTTOM_DETACH_SCROLL_THRESHOLD) {
+        loadNewerMessages();
+    }
+}
+
+async function enterDetachedAroundTarget(friendUsername, targetMessageId, convToken, data) {
+    if (convToken !== messagePaginationState.conversationToken || currentFriend !== friendUsername) {
+        return false;
+    }
+
+    const aroundMessages = Array.isArray(data && data.messages) ? data.messages : [];
+    const targetIdStr = String(targetMessageId);
+    const hasTargetInResult = aroundMessages.some((m) => m && String(m.id) === targetIdStr);
+    if (!hasTargetInResult) {
+        clearTargetNavigationProtection();
+        showToast("Message not available in this chat", "normal");
+        return false;
+    }
+
+    // Preserve liveTailBoundary from current timeline BEFORE clearing DOM
+    const box = typeof document !== "undefined" ? document.getElementById("messages") : null;
+    if (box) {
+        const { newest } = getBoundaryDomTuples(box);
+        if (newest && (!messagePaginationState.liveTailBoundary || compareSortTuples(newest, messagePaginationState.liveTailBoundary) > 0)) {
+            messagePaginationState.liveTailBoundary = newest;
+        }
+    }
+
+    // Invalidate previous window requests (older/newer) while preserving WS room, initial coordination & catch-up watermark
+    messagePaginationState.windowToken += 1;
+    ["olderController", "newerController"].forEach((ctrlKey) => {
+        if (messagePaginationState[ctrlKey]) {
+            try {
+                messagePaginationState[ctrlKey].abort();
+            } catch (_) {}
+            messagePaginationState[ctrlKey] = null;
+        }
+    });
+    clearProgrammaticScrollTimers();
+    messageScrollState.programmaticScroll.active = false;
+    messageScrollState.programmaticScroll.token += 1;
+    if (messageScrollState.bottomPinRafId) {
+        cancelScheduledAnimationFrame(messageScrollState.bottomPinRafId);
+        messageScrollState.bottomPinRafId = null;
+    }
+    messageScrollState.isUserPinnedBottom = false;
+
+    if (box) {
+        box.innerHTML = "";
+        delete box.dataset.lastDateKey;
+    }
+
+    const nextHasMore = Boolean(data && data.has_more);
+    const nextHasNewer = Boolean(data && data.has_newer);
+
+    messagePaginationState.isLoadingOlder = false;
+    messagePaginationState.olderError = false;
+    messagePaginationState.olderActiveCursor = null;
+    messagePaginationState.hasMore = nextHasMore;
+    messagePaginationState.nextCursor = nextHasMore && data.next_cursor ? data.next_cursor : null;
+    messagePaginationState.isLoadingNewer = false;
+    messagePaginationState.newerError = false;
+    messagePaginationState.newerActiveCursor = null;
+    messagePaginationState.hasNewer = nextHasNewer;
+    messagePaginationState.newerCursor = nextHasNewer && data.newer_cursor ? data.newer_cursor : null;
+    messagePaginationState.isDetachedHistoryWindow = true;
+
+    observeMessagesList(aroundMessages, { updateLiveTail: false });
+    renderInitialMessagesBatch(aroundMessages);
+
+    const { newest: detachedNewest } = getBoundaryDomTuples(box);
+    messagePaginationState.detachedNewestBoundary = detachedNewest;
+
+    if (box && messagePaginationState.hasMore && box.scrollHeight <= box.clientHeight) {
+        showOlderHistoryManualTrigger();
+    }
+    if (box && messagePaginationState.hasNewer && box.scrollHeight <= box.clientHeight) {
+        showNewerHistoryManualTrigger();
+    }
+
+    updateDetachedHistoryBar();
+    maybeExitDetachedHistoryToLiveTail();
+
+    const targetEl = document.querySelector(`.msg[data-message-id="${targetIdStr}"]`);
+    if (targetEl) {
+        scrollAndHighlightMessageElement(targetEl);
+    } else {
+        clearTargetNavigationProtection();
+    }
+    return true;
+}
+
+async function loadAndJumpToUnloadedMessage(messageId) {
+    const fetchFn = getPaginationFetch();
+    if (!fetchFn || !currentFriend || !messageId) {
+        clearTargetNavigationProtection();
+        return;
+    }
+
+    const friendUsername = currentFriend;
+    const convToken = messagePaginationState.conversationToken;
+    const safeIdStr = String(messageId).replace(/[^a-zA-Z0-9_-]/g, "");
+    const numericId = Number(safeIdStr);
+    if (!Number.isFinite(numericId) || numericId <= 0) {
+        clearTargetNavigationProtection();
+        showToast("Message not available in this chat", "normal");
+        return;
+    }
+
+    if (messagePaginationState.navigationController) {
+        try {
+            messagePaginationState.navigationController.abort();
+        } catch (_) {}
+        messagePaginationState.navigationController = null;
+    }
+
+    // Defect E: Defer unloaded deep navigation until initial REST + WS coordination completes
+    if (!messagePaginationState.initialCoordComplete) {
+        clearBottomPinIntentForTargetNavigation(null, convToken);
+        messagePaginationState.deferredNavigation = {
+            messageId: safeIdStr,
+            friendUsername,
+            convToken
+        };
+        messagePaginationState.isNavigatingToTarget = true;
+        return;
+    }
+
+    clearBottomPinIntentForTargetNavigation(null, convToken);
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    messagePaginationState.navigationController = controller;
+    messagePaginationState.isNavigatingToTarget = true;
+    let completedJumpToTarget = false;
+
+    const capturedSessionGen = typeof getSessionGeneration === "function" ? getSessionGeneration() : 0;
+    const capturedUser = typeof currentUser !== "undefined" ? currentUser : null;
+
+    try {
+        // Check if target is plausibly within NEARBY_TARGET_MAX_PAGES (<= 200 messages) of oldest loaded message
+        const box = typeof document !== "undefined" ? document.getElementById("messages") : null;
+        const { oldest: oldestTuple, newest: newestTuple } = getBoundaryDomTuples(box);
+        const oldestDomId = oldestTuple ? oldestTuple.id : null;
+        const newestDomId = newestTuple ? newestTuple.id : null;
+
+        const isPlausiblyNearby = Boolean(
+            oldestDomId !== null &&
+            numericId < oldestDomId &&
+            (oldestDomId - numericId) <= NEARBY_TARGET_MAX_PAGES * HISTORY_PAGE_SIZE &&
+            messagePaginationState.hasMore &&
+            messagePaginationState.nextCursor
+        );
+        const isWithinCurrentDetachedRange = Boolean(
+            newestDomId !== null &&
+            numericId > newestDomId &&
+            messagePaginationState.isDetachedHistoryWindow &&
+            messagePaginationState.hasNewer &&
+            messagePaginationState.newerCursor
+        );
+
+        if (isPlausiblyNearby) {
+            for (let page = 0; page < NEARBY_TARGET_MAX_PAGES; page++) {
+                if (convToken !== messagePaginationState.conversationToken || currentFriend !== friendUsername) {
+                    return;
+                }
+                if (controller && controller.signal && controller.signal.aborted) {
+                    return;
+                }
+                if (!messagePaginationState.hasMore || !messagePaginationState.nextCursor) {
+                    break;
+                }
+                await loadOlderMessages();
+                if (convToken !== messagePaginationState.conversationToken || currentFriend !== friendUsername) {
+                    return;
+                }
+                const loadedTarget = document.querySelector(`.msg[data-message-id="${safeIdStr}"]`);
+                if (loadedTarget) {
+                    messagePaginationState.navigationController = null;
+                    messagePaginationState.isNavigatingToTarget = false;
+                    completedJumpToTarget = true;
+                    scrollAndHighlightMessageElement(loadedTarget);
+                    return;
+                }
+            }
+        } else if (isWithinCurrentDetachedRange && (numericId - newestDomId) <= HISTORY_PAGE_SIZE) {
+            await loadNewerMessages();
+            if (convToken !== messagePaginationState.conversationToken || currentFriend !== friendUsername) {
+                return;
+            }
+            const loadedTarget = document.querySelector(`.msg[data-message-id="${safeIdStr}"]`);
+            if (loadedTarget) {
+                messagePaginationState.navigationController = null;
+                messagePaginationState.isNavigatingToTarget = false;
+                completedJumpToTarget = true;
+                scrollAndHighlightMessageElement(loadedTarget);
+                return;
+            }
+        }
+
+        // Deep historical target (or not found within contiguous bound): load around_id detached context
+        const url = `/chat/history/${encodeURIComponent(friendUsername)}/paginated?around_id=${encodeURIComponent(String(numericId))}&limit=${HISTORY_PAGE_SIZE}`;
+        const fetchOpts = { headers: getAuthRequestHeaders() };
+        if (controller) fetchOpts.signal = controller.signal;
+        const response = await fetchFn(url, fetchOpts);
+
+        const sessionStillValid = (typeof isSessionValid === "function" && capturedUser)
+            ? isSessionValid(capturedSessionGen, capturedUser)
+            : Boolean(typeof token === "undefined" || token);
+        if (
+            !sessionStillValid ||
+            convToken !== messagePaginationState.conversationToken ||
+            currentFriend !== friendUsername
+        ) {
+            return;
+        }
+
+        if (!response || !response.ok) {
+            showToast("Message not available in this chat", "normal");
+            return;
+        }
+
+        const data = await response.json();
+        if (
+            convToken !== messagePaginationState.conversationToken ||
+            currentFriend !== friendUsername
+        ) {
+            return;
+        }
+
+        messagePaginationState.navigationController = null;
+        messagePaginationState.isNavigatingToTarget = false;
+        completedJumpToTarget = Boolean(await enterDetachedAroundTarget(friendUsername, numericId, convToken, data));
+    } catch (err) {
+        if (err && err.name === "AbortError") {
+            return;
+        }
+        if (convToken === messagePaginationState.conversationToken && currentFriend === friendUsername) {
+            showToast("Message not available in this chat", "normal");
+        }
+    } finally {
+        if (messagePaginationState.navigationController === controller) {
+            messagePaginationState.navigationController = null;
+        }
+        if (convToken === messagePaginationState.conversationToken) {
+            messagePaginationState.isNavigatingToTarget = false;
+            if (!completedJumpToTarget) {
+                const ps = messageScrollState.programmaticScroll;
+                if (!ps || !ps.active || ps.kind !== "jump-target") {
+                    clearTargetNavigationProtection();
+                }
+            }
+        }
+    }
+}
+
+async function jumpToLatestMessages() {
+    const fetchFn = getPaginationFetch();
+    if (!currentFriend) return;
+    if (!fetchFn) {
+        clearNewMessagesUnread();
+        scrollMessagesToBottom({ smooth: true });
+        return;
+    }
+
+    const friendUsername = currentFriend;
+    const convToken = messagePaginationState.conversationToken;
+    const capturedSessionGen = typeof getSessionGeneration === "function" ? getSessionGeneration() : 0;
+    const capturedUser = typeof currentUser !== "undefined" ? currentUser : null;
+
+    // Invalidate detached window pagination & target navigation requests before transition
+    messagePaginationState.windowToken += 1;
+    const targetWindowToken = messagePaginationState.windowToken;
+    ["olderController", "newerController", "navigationController"].forEach((ctrlKey) => {
+        if (messagePaginationState[ctrlKey]) {
+            try {
+                messagePaginationState[ctrlKey].abort();
+            } catch (_) {}
+            messagePaginationState[ctrlKey] = null;
+        }
+    });
+    messagePaginationState.isLoadingOlder = false;
+    messagePaginationState.olderError = false;
+    messagePaginationState.isLoadingNewer = false;
+    messagePaginationState.newerError = false;
+    messagePaginationState.isNavigatingToTarget = false;
+    clearTargetNavigationProtection();
+
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    messagePaginationState.initialController = controller;
+
+    try {
+        const url = `/chat/history/${encodeURIComponent(friendUsername)}/paginated?limit=${HISTORY_PAGE_SIZE}`;
+        const fetchOpts = { headers: getAuthRequestHeaders() };
+        if (controller) fetchOpts.signal = controller.signal;
+        const response = await fetchFn(url, fetchOpts);
+
+        const sessionStillValid = (typeof isSessionValid === "function" && capturedUser)
+            ? isSessionValid(capturedSessionGen, capturedUser)
+            : Boolean(typeof token === "undefined" || token);
+        if (
+            !sessionStillValid ||
+            convToken !== messagePaginationState.conversationToken ||
+            targetWindowToken !== messagePaginationState.windowToken ||
+            currentFriend !== friendUsername
+        ) {
+            return;
+        }
+
+        if (!response || !response.ok) {
+            throw new Error(`HTTP ${response ? response.status : "error"}`);
+        }
+
+        const data = await response.json();
+        if (
+            convToken !== messagePaginationState.conversationToken ||
+            targetWindowToken !== messagePaginationState.windowToken ||
+            currentFriend !== friendUsername
+        ) {
+            return;
+        }
+
+        const latestMessages = Array.isArray(data && data.messages) ? data.messages : [];
+        const snapId = (data && typeof data.snapshot_since_id === "number")
+            ? data.snapshot_since_id
+            : null;
+
+        const box = typeof document !== "undefined" ? document.getElementById("messages") : null;
+        if (box) {
+            box.innerHTML = "";
+            delete box.dataset.lastDateKey;
+        }
+
+        messagePaginationState.initialController = null;
+        messagePaginationState.initialPending = false;
+        messagePaginationState.initialSuccess = true;
+        messagePaginationState.hasMore = Boolean(data && data.has_more);
+        messagePaginationState.nextCursor = data && data.next_cursor ? data.next_cursor : null;
+        messagePaginationState.hasNewer = false;
+        messagePaginationState.newerCursor = null;
+        messagePaginationState.isDetachedHistoryWindow = false;
+        messagePaginationState.detachedNewestBoundary = null;
+
+        if (snapId !== null && (messagePaginationState.catchupSinceId === null || snapId > messagePaginationState.catchupSinceId)) {
+            messagePaginationState.catchupSinceId = snapId;
+        }
+        observeMessagesList(latestMessages, { updateLiveTail: true });
+        renderInitialMessagesBatch(latestMessages);
+
+        // Reconcile pending live messages & buffered realtime events into the fresh live-tail window
+        const queuedPending = messagePaginationState.pendingLiveMessages.splice(0);
+        if (queuedPending.length > 0) {
+            const sortedQueued = sortMessagesChronologically(queuedPending);
+            for (let i = 0; i < sortedQueued.length; i++) {
+                upsertMessageInContiguousTimeline(sortedQueued[i], {
+                    updateLiveTail: true,
+                    suppressUnread: true
+                });
+            }
+        }
+        flushBufferedRealtimeMessages();
+
+        messagePaginationState.pendingLiveOverflow = false;
+        messagePaginationState.pendingLiveOverflowCount = 0;
+        messagePaginationState.catchupHasKnownGap = false;
+        syncLiveSynchronizationFlag();
+        hideNewerHistoryLoader();
+        hideDetachedHistoryBar();
+        clearNewMessagesUnread();
+        messageScrollState.isUserPinnedBottom = true;
+        scrollMessagesToBottom({ smooth: !prefersReducedMotion() });
+        scheduleBottomPin();
+
+        if (box && messagePaginationState.hasMore && box.scrollHeight <= box.clientHeight) {
+            showOlderHistoryManualTrigger();
+        }
+
+        if (
+            snapId !== null &&
+            messagePaginationState.maxObservedId !== null &&
+            messagePaginationState.maxObservedId > snapId &&
+            !messagePaginationState.wsDisconnected
+        ) {
+            runCatchupRecovery({ convToken, isInitialCoordination: false });
+        }
+    } catch (err) {
+        if (err && err.name === "AbortError") {
+            return;
+        }
+        if (convToken === messagePaginationState.conversationToken && currentFriend === friendUsername) {
+            showToast("Couldn't jump to latest messages", "error");
+        }
+    }
+}
+
+function addMessage(sender, senderDisplayName, text, imageUrl, timestamp, messageId, status, readAt, editedAt, isDeleted = false, deletedAt = "", reactions = null, replyTo = null, videoUrl = null, fileUrl = null, fileName = null, fileSize = null, mediaType = null, voiceUrl = null) {
+    const incomingArgs = {
+        sender, senderDisplayName, text, imageUrl, timestamp, messageId,
+        status, readAt, editedAt, isDeleted, deletedAt, reactions,
+        replyTo, videoUrl, fileUrl, fileName, fileSize, mediaType, voiceUrl
+    };
+    const paginatedEnabled = Boolean(getPaginationFetch());
+
+    if (
+        paginatedEnabled &&
+        messagePaginationState.friendUsername === currentFriend &&
+        (messagePaginationState.initialPending || !messagePaginationState.initialCoordComplete || messagePaginationState.isCatchupRunning)
+    ) {
+        observeMessageMetadata(messageId, timestamp, { updateLiveTail: true });
+        appendBoundedRealtimeBuffer(incomingArgs);
+        if (messageScrollState.hydrationMode !== "none") {
+            touchHistoryHydrationQuietTimer();
+        }
+        return;
+    }
+
+    const box = document.getElementById("messages");
+    const isMe = sender === currentUser;
+
+    const existingEl = findExistingMessageElementById(box, messageId);
+    if (existingEl) {
+        observeMessageMetadata(messageId, timestamp, { updateLiveTail: !messagePaginationState.isDetachedHistoryWindow });
+        reconcileExistingMessageElement(existingEl, sender, text, status, readAt, editedAt, isDeleted, deletedAt, reactions);
+        return;
+    }
+
+    if (paginatedEnabled && messagePaginationState.isDetachedHistoryWindow && messagePaginationState.friendUsername === currentFriend) {
+        queueDetachedLiveMessage(incomingArgs);
+        return;
+    }
+
+    if (shouldIgnoreLegacyReplayFrame(messageId)) {
+        return;
+    }
+
+    observeMessageMetadata(messageId, timestamp, { updateLiveTail: true });
+    clearInitialHistoryPlaceholder();
+
+    if (paginatedEnabled && messagePaginationState.initialSuccess && box) {
+        const { oldest, newest } = getBoundaryDomTuples(box);
+        const incomingTuple = getMicrosecondSortTuple(timestamp, messageId);
+        const numId = Number(messageId);
+        if (oldest && compareSortTuples(incomingTuple, oldest) < 0 && messagePaginationState.hasMore) {
+            // Outside loaded oldest boundary while earlier history exists: never append out-of-order; recover via watermark if newer ID
+            if (
+                Number.isFinite(numId) &&
+                typeof messagePaginationState.catchupSinceId === "number" &&
+                numId > messagePaginationState.catchupSinceId
+            ) {
+                runCatchupRecovery({ convToken: messagePaginationState.conversationToken, isInitialCoordination: false });
+            }
+            return;
+        }
+        if (newest && compareSortTuples(incomingTuple, newest) <= 0) {
+            const inserted = insertMessageElementChronologically(box, incomingArgs);
+            if (inserted) {
+                if (messageScrollState.hydrationMode !== "none") {
+                    touchHistoryHydrationQuietTimer();
+                }
+                return;
+            }
+        }
+    }
+
+    const wasNearBottom = isMessagesNearBottom(box);
+
+    // 0. Parse timestamp and determine local-calendar date key
+    const { currentTimeMs, currentDateKey } = getLocalDateKeyFromTimestamp(timestamp);
+
+    // 0b. Insert Date Separator if calendar date changed
+    if (box && currentDateKey && box.dataset.lastDateKey !== currentDateKey && typeof document !== "undefined" && document.body) {
+        const existingSeparator = (typeof box.querySelector === "function")
+            ? box.querySelector(`.chat-date-separator[data-date-key="${currentDateKey}"]`)
+            : null;
+        if (!existingSeparator) {
+            const bottomBar = (typeof box.querySelector === "function")
+                ? box.querySelector(".chat-history-bottom-bar")
+                : null;
+            if (bottomBar) {
+                box.insertBefore(createDateSeparatorElement(currentDateKey, timestamp), bottomBar);
+            } else {
+                box.appendChild(createDateSeparatorElement(currentDateKey, timestamp));
+            }
+        }
+        box.dataset.lastDateKey = currentDateKey;
+    }
+
+    // 0c. Grouping determination against previous actual .msg element
+    let groupingState = "group-standalone";
+    if (box) {
+        const existingMsgs = (typeof box.querySelectorAll === "function")
+            ? box.querySelectorAll(".msg")
+            : (box.children || []).filter(c => c.classList && c.classList.contains("msg"));
+        const prevMsg = existingMsgs && existingMsgs.length > 0 ? existingMsgs[existingMsgs.length - 1] : null;
+
+        if (prevMsg) {
+            const prevSender = prevMsg.dataset ? prevMsg.dataset.sender : null;
+            const prevDateKey = prevMsg.dataset ? prevMsg.dataset.dateKey : null;
+            const prevTimeMs = prevMsg.dataset && prevMsg.dataset.timeMs ? Number(prevMsg.dataset.timeMs) : null;
+
+            if (canGroupMessagePair(prevSender, prevDateKey, prevTimeMs, sender, currentDateKey, currentTimeMs)) {
+                upgradePrecedingMessageForGrouping(prevMsg);
+                groupingState = "group-last";
+            }
+        }
+    }
+
+    const div = buildMessageBubbleElement(incomingArgs, groupingState);
+
+    if (box) {
+        const bottomBar = (typeof box.querySelector === "function")
+            ? box.querySelector(".chat-history-bottom-bar")
+            : null;
+        if (bottomBar) {
+            box.insertBefore(div, bottomBar);
+        } else {
+            box.appendChild(div);
+        }
+    } else {
+        return;
+    }
 
     if (messageScrollState.hydrationMode === "initial") {
         touchHistoryHydrationQuietTimer();
@@ -4027,3 +6772,21 @@ window.resetMessageScrollState = resetMessageScrollState;
 window.beginProgrammaticScroll = beginProgrammaticScroll;
 window.finalizeProgrammaticScroll = finalizeProgrammaticScroll;
 window.cancelProgrammaticScrollByUser = cancelProgrammaticScrollByUser;
+window.messagePaginationState = messagePaginationState;
+window.resetMessagePaginationState = resetMessagePaginationState;
+window.loadInitialPaginatedHistory = loadInitialPaginatedHistory;
+window.loadOlderMessages = loadOlderMessages;
+window.loadNewerMessages = loadNewerMessages;
+window.prependOlderMessagesBatch = prependOlderMessagesBatch;
+window.appendNewerMessagesBatch = appendNewerMessagesBatch;
+window.buildMessageBubbleElement = buildMessageBubbleElement;
+window.buildJoinRoomPayload = buildJoinRoomPayload;
+window.handleWebSocketConnectedForRoom = handleWebSocketConnectedForRoom;
+window.handleWebSocketDisconnected = handleWebSocketDisconnected;
+window.handleRoomJoinedAck = handleRoomJoinedAck;
+window.reconcileCatchupPageMessages = reconcileCatchupPageMessages;
+window.runCatchupRecovery = runCatchupRecovery;
+window.retryCatchupRecovery = retryCatchupRecovery;
+window.jumpToLatestMessages = jumpToLatestMessages;
+window.loadAndJumpToUnloadedMessage = loadAndJumpToUnloadedMessage;
+window.maybeExitDetachedHistoryToLiveTail = maybeExitDetachedHistoryToLiveTail;
